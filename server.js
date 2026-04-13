@@ -183,7 +183,20 @@ function parseToolCalls(text, rawHtml = '') {
     }
   }
 
-  return results;
+  // Filtre: Claude bazen kuralları tekrar eder (Örn: "Anladım, command:komut..."). 
+  // O agresif JSON çıkarıcı bu örnekleri gerçek komut sanmasın!
+  const finalResults = results.filter(t => {
+     if (!t || !t.name || !t.input) return false;
+     if (t.name === "Bash" && (t.input.command === "komut" || t.input.command === "mkdir -p hudayi")) return false;
+     if (t.name === "Read" && t.input.file_path === "/yol/dosya") return false;
+     if (t.name === "Write" && (t.input.file_path === "/yol/dosya" || t.input.file_path === "hudayi/arici.txt" || t.input.content === "harici")) return false;
+     if (t.name === "Edit" && t.input.file_path === "/yol") return false;
+     if (t.name === "Glob" && (t.input.pattern === "*.js" || t.input.path === "/yol")) return false;
+     if (t.name === "Grep" && (t.input.pattern === "ara" || t.input.path === "/yol")) return false;
+     return true;
+  });
+
+  return finalResults;
 }
 
 // ─── FIX 1: Tip belli olunca content_block gönder (önceden değil) ──────────
@@ -351,8 +364,9 @@ app.post('/v1/messages', async (req, res) => {
       console.log(`♻️ Mevcut oturum kullanılıyor. Eklenen yeni mesaj sayısı: ${filteredDiff.length}`);
       finalPromptText = buildPrompt(filteredDiff, tools, false); // preamble yok
       
-      // Not: prompt sonuna ekstra not eklemek modelin kullanıcı gibi davranıp notu onaylamasına
-      // sebep olduğu için ultimate regex bypass'a güvenip metni saf bırakıyoruz.
+      if (tools.length > 0 && finalPromptText.trim().length > 0) {
+        finalPromptText += '\n\n<system-reminder>LÜTFEN DİKKAT: Üreteceğin <tool_call> JSON objesini MUTLAKA ```json ... ``` kod bloğu içine sar. İçindeki tırnaklar (") ve ters bölüler (\\n) aksi takdirde bozuluyor. Bunu yazarken bana "Tamam anladım" deme, sadece uygula.</system-reminder>';
+      }
     } else {
       console.log(`🆕 Yeni oturum başlatılıyor... (Geçmiş değişti veya ilk mesaj)`);
       activeSessionMessages = null;

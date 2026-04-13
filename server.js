@@ -94,24 +94,28 @@ function hasRealContent(messages) {
 }
 
 // ─── FIX 4: Birden fazla <tool_call> parse et ve Esnek JSON Fallback ───────
-function parseToolCalls(text) {
+function parseToolCalls(text, rawHtml = '') {
   const results = [];
   
-  // 1. Önce kurala uygun <tool_call> taglerini ayıklayalım
-  const regex = /<tool_call>([\s\S]*?)<\/tool_call>/g;
+  // 1. Önce kurala uygun <tool_call> taglerini HTML içinden ayıklayalım (tarayıcı innerText'te silebilir!)
+  const regex = /(?:<|&lt;)tool_call(?:>|&gt;)([\s\S]*?)(?:<|&lt;)\/tool_call(?:>|&gt;)/g;
   let match;
-  while ((match = regex.exec(text)) !== null) {
-    try {
-      const data = JSON.parse(match[1].trim());
-      if (data.name && data.input !== undefined) results.push(data);
-    } catch (_) {}
+  // Hem rawHtml hem text üstünde arayalım
+  const targets = [rawHtml, text];
+  for (const target of targets) {
+    while ((match = regex.exec(target)) !== null) {
+      try {
+        let jsonStr = match[1].trim();
+        // HTML entity decode
+        jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+        const data = JSON.parse(jsonStr);
+        if (data.name && data.input !== undefined) results.push(data);
+      } catch (_) {}
+    }
+    if (results.length > 0) return results;
   }
-  
-  // Eğer bulduysak direkt dön (Çoğunlukla bu çalışır)
-  if (results.length > 0) return results;
 
-  // 2. Fallback: Claude bazen tag'i unutur veya tarayıcı `<tool_call>` HTML tag'i 
-  // sandığı için innerText'te göstermez. Sadece saf JSON varsa onu bulalım.
+  // 2. Fallback: Sadece saf JSON varsa onu bulalım. Açık metinde (text) aramak daha güvenlidir.
   let depth = 0;
   let start = -1;
   let inString = false;
@@ -132,7 +136,9 @@ function parseToolCalls(text) {
         if (depth === 0 && start !== -1) {
           try {
             const jsonStr = text.substring(start, i + 1);
-            const data = JSON.parse(jsonStr);
+            // Literal newline bug fix
+            const safeJsonStr = jsonStr.replace(/\n/g, '\\n').replace(/\r/g, '');
+            const data = JSON.parse(safeJsonStr);
             // Bulunan JSON bir tool objesi formatındaysa kabul et
             if (data && data.name && data.input !== undefined) {
               results.push(data);
@@ -444,7 +450,7 @@ app.post('/v1/messages', async (req, res) => {
     }
     
     // ── GÜVENLİ METİN OKUMA: Streaming esnasındaki Markdown kesilmelerini önlemek için en son halini alıyoruz
-    const finalText = await browserPage.evaluate(() => {
+    const finalDomData = await browserPage.evaluate(() => {
         const selectors = [
           '.font-claude-response-body',
           '[data-testid="assistant-message"]',
@@ -457,17 +463,23 @@ app.post('/v1/messages', async (req, res) => {
           msgs = Array.from(document.querySelectorAll(sel));
           if (msgs.length > 0) break;
         }
-        if (msgs.length === 0) return '';
+        if (msgs.length === 0) return { text: '', html: '' };
         const last = msgs[msgs.length - 1];
         const clone = last.cloneNode(true);
         clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
-        return clone.innerText.trim();
+        return { 
+          text: clone.innerText.trim(), 
+          html: clone.innerHTML 
+        };
     });
+
+    const finalText = finalDomData.text;
+    const finalHtml = finalDomData.html;
 
     console.log(`\n✅ Yanıt Tamamlandı (${finalText.length} char)`);
 
     // ── FIX 4: Tüm tool call'ları parse et ──────────────────────────────
-    const toolCalls = parseToolCalls(finalText);
+    const toolCalls = parseToolCalls(finalText, finalHtml);
 
     if (toolCalls.length > 0 && tools.length > 0) {
       cleanup();

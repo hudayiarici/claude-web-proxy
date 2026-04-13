@@ -171,41 +171,45 @@ app.post('/v1/messages', async (req, res) => {
   const lastMsg = messages[messages.length - 1].content;
   const dedupKey = (typeof lastMsg === 'string' ? lastMsg : JSON.stringify(lastMsg)) + '_len_' + messages.length;
 
-  // ── Dahili Claude Code istekleri ─────────────────────────────────────────
-  if (fullPrompt.includes('Generate a concise') && fullPrompt.includes('title')) {
-    console.log('⚡ Session title bypass');
-    return res.json({ content: [{ type: 'text', text: '{"title": "Chat"}' }], role: 'assistant', model: requestedModel });
-  }
-  if (fullPrompt.includes('Write a short summary label') && fullPrompt.includes('Tools completed')) {
-    console.log('⚡ Tool summary bypass');
-    return res.json({ content: [{ type: 'text', text: 'Completed' }], role: 'assistant', model: requestedModel });
+  // ── Dahili Claude Code istekleri ve ARAÇSIZ mesajlar (Token Koruması) ───
+  // Eğer Claude Code hiç tool (araç) göndermemişse, bu ya arka plan başlık 
+  // oluşturma (title) işlemidir ya da sadece "selam" gibi basit bir moddur.
+  // Bunları claude.ai'a (tarayıcıya) KESİNLİKLE göndermiyoruz ki limit harcamasın!
+  if (!tools || tools.length === 0) {
+    console.log('⚡ Araçsız (ham) mesaj bypass ediliyor... (Limit harcanmadı)');
+    // Eğer başlık istiyorsa uygun JSON formatı dön
+    if (fullPrompt.includes('title')) {
+      return res.json({ content: [{ type: 'text', text: '{"title": "Chat"}' }], role: 'assistant', model: requestedModel });
+    }
+    // Aksi halde düz bir merhaba mesajı dönüp konuyu kapat, gerçek agent emri geldiğinde claude'a gidecek
+    const quickReply = "Merhaba! Size nasıl yardımcı olabilirim?";
+    if (stream) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      const msgId = 'msg_quick_' + Date.now();
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: requestedModel, content: [], stop_reason: null, usage: FAKE_USAGE } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: quickReply } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: FAKE_USAGE })}\n\n`);
+      res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+      return res.end();
+    }
+    return res.json({ id: 'msg_quick', type: 'message', content: [{ type: 'text', text: quickReply }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
   }
 
-  // ── İLK HAM MESAJI ATLA — Claude Code her turn'da 2 request atar ───────────
-  // 1. Ham: messages=[{role:"user", content:"selam"}]  ← system-reminder YOK → ack
-  // 2. Gerçek: aynı mesaj ama <system-reminder> eklenmiş → işle
-  // tool_result varsa bu 2. değil, tool sonucu → also işle
-  const lastContent = messages[messages.length - 1]?.content;
-  const lastRawText = (typeof lastContent === 'string' ? lastContent
-    : Array.isArray(lastContent) ? lastContent.map(c => c.text || '').join('')
-    : lastContent?.text || '');
-  const hasSystemReminder = lastRawText.includes('<system-reminder');
-  const hasToolResult = Array.isArray(lastContent) &&
-    lastContent.some(c => c.type === 'tool_result');
-  const isFirstRawRequest = !hasSystemReminder && !hasToolResult &&
-    messages[messages.length - 1]?.role === 'user';
-
-  if (isFirstRawRequest) {
-    console.log(`⚡ İlk ham mesaj → ack (system-reminder versiyonu gelecek)`);
+  // ── FIX 3: Gerçek içerik yoksa (sadece system-reminder) hızlı ack ────────
+  if (!hasRealContent(messages)) {
+    console.log('⚡ system-reminder only — hızlı ack');
     if (stream) {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
       return sendEmptySSE(res, requestedModel);
     }
-    return res.json({ id: 'msg_raw_ack', type: 'message', content: [{ type: 'text', text: ' ' }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
+    return res.json({ id: 'msg_ack', type: 'message', content: [{ type: 'text', text: ' ' }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
   }
-
 
   // ── Dedup ────────────────────────────────────────────────────────────────
   if (processedTextSet.has(dedupKey) && isBusy) {

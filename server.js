@@ -158,6 +158,26 @@ function parseToolCalls(text, rawHtml = '') {
     }
   }
 
+  // 3. Ultimate Fallback: Eğer ReactMarkdown " (tırnak) karakterlerini bozduğu için
+  // JS JSON.parse tamamen patlıyorsa, Regex ile direkt key'leri çıkartıyoruz! (JSON bypass)
+  if (results.length === 0) {
+     const writeMatch = text.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*)"\s*}\s*}/);
+     if (writeMatch) {
+        results.push({ name: "Write", input: { file_path: writeMatch[1], content: writeMatch[2] } });
+        return results;
+     }
+     const bashMatch = text.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*)"\s*}\s*}/);
+     if (bashMatch) {
+         results.push({ name: "Bash", input: { command: bashMatch[1] } });
+         return results;
+     }
+     const readMatch = text.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
+     if (readMatch) {
+         results.push({ name: "Read", input: { file_path: readMatch[1] } });
+         return results;
+     }
+  }
+
   return results;
 }
 

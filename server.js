@@ -103,16 +103,44 @@ function parseToolCalls(text, rawHtml = '') {
   // Hem rawHtml hem text üstünde arayalım
   const targets = [rawHtml, text];
   for (const target of targets) {
+    const unescapeFn = (str) => {
+      if (!str) return str;
+      return str
+          .replace(/\\n/g, '\n')
+          .replace(/\\r/g, '\r')
+          .replace(/\\t/g, '\t')
+          .replace(/\\"/g, '"')
+          .replace(/\\\\/g, '\\');
+    };
+
+    const extractEmergency = (toolText) => {
+      let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
+      if (match) return { name: "Write", input: { file_path: match[1], content: unescapeFn(match[2]) } };
+      
+      match = toolText.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
+      if (match) return { name: "Bash", input: { command: unescapeFn(match[1]) } };
+      
+      match = toolText.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
+      if (match) return { name: "Read", input: { file_path: match[1] } };
+      
+      return null;
+    };
+
     while ((match = regex.exec(target)) !== null) {
+      let jsonStr = match[1].trim();
+      jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
       try {
-        let jsonStr = match[1].trim();
-        // HTML entity decode
-        jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
         const data = JSON.parse(jsonStr);
         if (data.name && data.input !== undefined) results.push(data);
       } catch (e) {
-        console.log("❌ HTML Regex JSON Parse Hatası:", e.message, "\nRaw Text:", match[1].substring(0, 300));
-        require('fs').writeFileSync('debug-json-fail.txt', "HTML REGEX FAIL:\n" + e.message + "\n\nHTML STR = " + match[1]);
+        console.log("❌ HTML Regex JSON Parse Hatası:", e.message, "-> Kurtarmaya çalışılıyor...");
+        const recovered = extractEmergency(jsonStr);
+        if (recovered) {
+           console.log("✅ Regex ile kurtarıldı:", recovered.name);
+           results.push(recovered);
+        } else {
+           require('fs').writeFileSync('debug-json-fail.txt', "HTML REGEX FAIL:\n" + e.message + "\n\nHTML STR = " + jsonStr);
+        }
       }
     }
     if (results.length > 0) return results;
@@ -147,8 +175,15 @@ function parseToolCalls(text, rawHtml = '') {
               results.push(data);
             }
           } catch(e) {
-            console.log("❌ Fallback JSON Parse Hatası:", e.message, "\nSafe Text:", text.substring(start, start + 300));
-            require('fs').appendFileSync('debug-json-fail.txt', "\nFALLBACK FAIL:\n" + e.message + "\n\nTEXT =\n" + text.substring(start, i + 1));
+            console.log("❌ Fallback JSON Parse Hatası:", e.message, "-> Kurtarmaya çalışılıyor...");
+            const jsonStr = text.substring(start, i + 1);
+            const recovered = extractEmergency(jsonStr);
+            if (recovered) {
+               console.log("✅ Fallback Regex ile kurtarıldı:", recovered.name);
+               results.push(recovered);
+            } else {
+               require('fs').appendFileSync('debug-json-fail.txt', "\nFALLBACK FAIL:\n" + e.message + "\n\nTEXT =\n" + jsonStr);
+            }
           }
           start = -1;
         } else if (depth < 0) {
@@ -156,35 +191,6 @@ function parseToolCalls(text, rawHtml = '') {
         }
       }
     }
-  }
-
-  // 3. Ultimate Fallback: Eğer ReactMarkdown " (tırnak) karakterlerini bozduğu için
-  // JS JSON.parse tamamen patlıyorsa, Regex ile direkt key'leri çıkartıyoruz! (JSON bypass)
-  if (results.length === 0) {
-     const unescapeFn = (str) => {
-        if (!str) return str;
-        return str
-            .replace(/\\n/g, '\n')
-            .replace(/\\r/g, '\r')
-            .replace(/\\t/g, '\t')
-            .replace(/\\"/g, '"')
-            .replace(/\\\\/g, '\\');
-     };
-     const writeMatch = text.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*)"\s*}\s*}/);
-     if (writeMatch) {
-        results.push({ name: "Write", input: { file_path: writeMatch[1], content: unescapeFn(writeMatch[2]) } });
-        return results;
-     }
-     const bashMatch = text.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*)"\s*}\s*}/);
-     if (bashMatch) {
-         results.push({ name: "Bash", input: { command: unescapeFn(bashMatch[1]) } });
-         return results;
-     }
-     const readMatch = text.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
-     if (readMatch) {
-         results.push({ name: "Read", input: { file_path: readMatch[1] } });
-         return results;
-     }
   }
 
   return results;

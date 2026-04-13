@@ -325,6 +325,13 @@ app.post('/v1/messages', async (req, res) => {
       const filteredDiff = diffMessages.filter(m => m.role !== 'assistant');
       console.log(`♻️ Mevcut oturum kullanılıyor. Eklenen yeni mesaj sayısı: ${filteredDiff.length}`);
       finalPromptText = buildPrompt(filteredDiff, tools, false); // preamble yok
+      
+      // FIX: Kalıcı oturumda preamble yollamadığımız için Claude bazen JSON objesini
+      // markdown kod bloğu içine almayı unutuyor. Bu da HTML renderer'ın C kodundaki
+      // " ve \n gibi kaçış karakterlerini bozmasına neden oluyor!
+      if (tools.length > 0 && finalPromptText.trim().length > 0) {
+        finalPromptText += '\n\n(ÖNEMLİ HATIRLATMA: Üreteceğin <tool_call> JSON objesini lütfen mutlaka ```json ... ``` kod bloğu içine sar. Aksi takdirde içindeki kaçış karakterleri (Tırnak vb.) parse edilirken bozuluyor!)';
+      }
     } else {
       console.log(`🆕 Yeni oturum başlatılıyor... (Geçmiş değişti veya ilk mesaj)`);
       activeSessionMessages = null;

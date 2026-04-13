@@ -103,22 +103,12 @@ function parseToolCalls(text, rawHtml = '') {
   // Hem rawHtml hem text üstünde arayalım
   const targets = [rawHtml, text];
   for (const target of targets) {
-    const unescapeFn = (str) => {
-      if (!str) return str;
-      return str
-          .replace(/\\n/g, '\n')
-          .replace(/\\r/g, '\r')
-          .replace(/\\t/g, '\t')
-          .replace(/\\"/g, '"')
-          .replace(/\\\\/g, '\\');
-    };
-
     const extractEmergency = (toolText) => {
       let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
-      if (match) return { name: "Write", input: { file_path: match[1], content: unescapeFn(match[2]) } };
+      if (match) return { name: "Write", input: { file_path: match[1], content: match[2] } };
       
       match = toolText.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
-      if (match) return { name: "Bash", input: { command: unescapeFn(match[1]) } };
+      if (match) return { name: "Bash", input: { command: match[1] } };
       
       match = toolText.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
       if (match) return { name: "Read", input: { file_path: match[1] } };
@@ -454,15 +444,22 @@ app.post('/v1/messages', async (req, res) => {
         const lastBody = bodies[bodies.length - 1];
         
         let container = lastBody;
-        // 3 seviye yukarı çıkarsak (veya grid/flex kapsayıcısını bulursak) tüm mesajı yakalarız.
-        // Claude.ai'da genelde 2-3 seviye üstte tüm turn'ü kapsayan bir div vardır.
-        // Eğer bulamazsak bile parentNode.parentNode yapmak garantidir.
-        let tryLevels = 4;
-        while (container.parentElement && tryLevels > 0) {
-           container = container.parentElement;
-           // Eğer kullanıcının mesajına tırmandıysak veya ana root'a çıktıysak dur
-           // Bunu engellemek için class kontrolü yapabiliriz ama 3 seviye genelde güvenlidir.
-           tryLevels--;
+        const msgWrapper = lastBody.closest('[data-testid="assistant-message"], [data-testid="message-wrapper"], .font-claude-message');
+        if (msgWrapper) {
+           container = msgWrapper;
+        } else {
+           // Fallback common ancestor for all bodies
+           if (bodies.length > 1) {
+              let p = lastBody.parentElement;
+              while (p && !p.contains(bodies[0])) p = p.parentElement;
+              if (p) container = p;
+           } else {
+              let tryLevels = 4;
+              while (container.parentElement && tryLevels > 0) {
+                 container = container.parentElement;
+                 tryLevels--;
+              }
+           }
         }
         
         const clone = container.cloneNode(true);
@@ -501,10 +498,21 @@ app.post('/v1/messages', async (req, res) => {
         const lastBody = bodies[bodies.length - 1];
         
         let container = lastBody;
-        let tryLevels = 4;
-        while (container.parentElement && tryLevels > 0) {
-           container = container.parentElement;
-           tryLevels--;
+        const msgWrapper = lastBody.closest('[data-testid="assistant-message"], [data-testid="message-wrapper"], .font-claude-message');
+        if (msgWrapper) {
+           container = msgWrapper;
+        } else {
+           if (bodies.length > 1) {
+              let p = lastBody.parentElement;
+              while (p && !p.contains(bodies[0])) p = p.parentElement;
+              if (p) container = p;
+           } else {
+              let tryLevels = 4;
+              while (container.parentElement && tryLevels > 0) {
+                 container = container.parentElement;
+                 tryLevels--;
+              }
+           }
         }
 
         const clone = container.cloneNode(true);

@@ -109,7 +109,10 @@ function parseToolCalls(text, rawHtml = '') {
 
   const extractEmergency = (toolText) => {
     let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
-    if (match) return { name: "Write", input: { file_path: match[1], content: unescapeFn(match[2]) } };
+    if (match) {
+        let text = unescapeFn(match[2]);
+        return { name: "Write", input: { file_path: match[1], content: fixCStringNewlines(text) } };
+    }
     
     match = toolText.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
     if (match) return { name: "Bash", input: { command: unescapeFn(match[1]) } };

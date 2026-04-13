@@ -139,6 +139,27 @@ function parseToolCalls(text, rawHtml = '') {
     return result;
   };
 
+  const isDummyTool = (t) => {
+    if (!t || !t.name || !t.input) return true;
+    const cmd = t.input.command ? t.input.command.trim() : "";
+    const fp = t.input.file_path ? t.input.file_path.trim() : "";
+    const p = t.input.path ? t.input.path.trim() : "";
+    const pat = t.input.pattern ? t.input.pattern.trim() : "";
+    const cont = t.input.content ? t.input.content.trim() : "";
+    const q = t.input.query ? t.input.query.trim() : "";
+    const url = t.input.url ? t.input.url.trim() : "";
+
+    if (t.name === "Bash" && (cmd === "komut" || cmd === "mkdir -p hudayi")) return true;
+    if (t.name === "Read" && fp.includes("/yol/dosya")) return true;
+    if (t.name === "Write" && (fp.includes("/yol/dosya") || fp.includes("hudayi/arici.txt") || cont === "harici")) return true;
+    if (t.name === "Edit" && fp.includes("/yol")) return true;
+    if (t.name === "Glob" && (pat === "*.js" || p.includes("/yol"))) return true;
+    if (t.name === "Grep" && (pat === "ara" || p.includes("/yol"))) return true;
+    if (t.name === "WebSearch" && q === "terim") return true;
+    if (t.name === "WebFetch" && url.includes("https://...")) return true;
+    return false;
+  };
+
   // 1. Önce kurala uygun <tool_call> taglerini HTML içinden ayıklayalım (tarayıcı innerText'te silebilir!)
   const regex = /(?:<|&lt;)tool_call(?:>|&gt;)([\s\S]*?)(?:<|&lt;)\/tool_call(?:>|&gt;)/g;
   let match;
@@ -168,22 +189,7 @@ function parseToolCalls(text, rawHtml = '') {
         }
       }
     }
-    const filtered = results.filter(t => {
-      if (!t || !t.name || !t.input) return false;
-      const cmd = t.input.command ? t.input.command.trim() : "";
-      const fp = t.input.file_path ? t.input.file_path.trim() : "";
-      const p = t.input.path ? t.input.path.trim() : "";
-      const pat = t.input.pattern ? t.input.pattern.trim() : "";
-      const cont = t.input.content ? t.input.content.trim() : "";
-
-      if (t.name === "Bash" && (cmd === "komut" || cmd === "mkdir -p hudayi")) return false;
-      if (t.name === "Read" && fp.includes("/yol/dosya")) return false;
-      if (t.name === "Write" && (fp.includes("/yol/dosya") || fp.includes("hudayi/arici.txt") || cont === "harici")) return false;
-      if (t.name === "Edit" && fp.includes("/yol")) return false;
-      if (t.name === "Glob" && (pat === "*.js" || p.includes("/yol"))) return false;
-      if (t.name === "Grep" && (pat === "ara" || p.includes("/yol"))) return false;
-      return true;
-    });
+    const filtered = results.filter(t => !isDummyTool(t));
     if (filtered.length > 0) return filtered;
   }
 
@@ -246,24 +252,9 @@ function parseToolCalls(text, rawHtml = '') {
     }
   }
 
-  const finalResults = results.filter(t => {
-     if (!t || !t.name || !t.input) return false;
-     const cmd = t.input.command ? t.input.command.trim() : "";
-     const fp = t.input.file_path ? t.input.file_path.trim() : "";
-     const p = t.input.path ? t.input.path.trim() : "";
-     const pat = t.input.pattern ? t.input.pattern.trim() : "";
-     const cont = t.input.content ? t.input.content.trim() : "";
+  }
 
-     if (t.name === "Bash" && (cmd === "komut" || cmd === "mkdir -p hudayi")) return false;
-     if (t.name === "Read" && fp.includes("/yol/dosya")) return false;
-     if (t.name === "Write" && (fp.includes("/yol/dosya") || fp.includes("hudayi/arici.txt") || cont === "harici")) return false;
-     if (t.name === "Edit" && fp.includes("/yol")) return false;
-     if (t.name === "Glob" && (pat === "*.js" || p.includes("/yol"))) return false;
-     if (t.name === "Grep" && (pat === "ara" || p.includes("/yol"))) return false;
-     return true;
-  });
-
-  return finalResults;
+  return results.filter(t => !isDummyTool(t));
 }
 
 // ─── FIX 1: Tip belli olunca content_block gönder (önceden değil) ──────────

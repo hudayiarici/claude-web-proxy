@@ -161,14 +161,23 @@ function parseToolCalls(text, rawHtml = '') {
   // 3. Ultimate Fallback: Eğer ReactMarkdown " (tırnak) karakterlerini bozduğu için
   // JS JSON.parse tamamen patlıyorsa, Regex ile direkt key'leri çıkartıyoruz! (JSON bypass)
   if (results.length === 0) {
+     const unescapeFn = (str) => {
+        if (!str) return str;
+        return str
+            .replace(/\\n/g, '\n')
+            .replace(/\\r/g, '\r')
+            .replace(/\\t/g, '\t')
+            .replace(/\\"/g, '"')
+            .replace(/\\\\/g, '\\');
+     };
      const writeMatch = text.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*)"\s*}\s*}/);
      if (writeMatch) {
-        results.push({ name: "Write", input: { file_path: writeMatch[1], content: writeMatch[2] } });
+        results.push({ name: "Write", input: { file_path: writeMatch[1], content: unescapeFn(writeMatch[2]) } });
         return results;
      }
      const bashMatch = text.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*)"\s*}\s*}/);
      if (bashMatch) {
-         results.push({ name: "Bash", input: { command: bashMatch[1] } });
+         results.push({ name: "Bash", input: { command: unescapeFn(bashMatch[1]) } });
          return results;
      }
      const readMatch = text.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
@@ -346,12 +355,8 @@ app.post('/v1/messages', async (req, res) => {
       console.log(`♻️ Mevcut oturum kullanılıyor. Eklenen yeni mesaj sayısı: ${filteredDiff.length}`);
       finalPromptText = buildPrompt(filteredDiff, tools, false); // preamble yok
       
-      // FIX: Kalıcı oturumda preamble yollamadığımız için Claude bazen JSON objesini
-      // markdown kod bloğu içine almayı unutuyor. Bu da HTML renderer'ın C kodundaki
-      // " ve \n gibi kaçış karakterlerini bozmasına neden oluyor!
-      if (tools.length > 0 && finalPromptText.trim().length > 0) {
-        finalPromptText += '\n\n(ÖNEMLİ HATIRLATMA: Üreteceğin <tool_call> JSON objesini lütfen mutlaka ```json ... ``` kod bloğu içine sar. Aksi takdirde içindeki kaçış karakterleri (Tırnak vb.) parse edilirken bozuluyor!)';
-      }
+      // Not: prompt sonuna ekstra not eklemek modelin kullanıcı gibi davranıp notu onaylamasına
+      // sebep olduğu için ultimate regex bypass'a güvenip metni saf bırakıyoruz.
     } else {
       console.log(`🆕 Yeni oturum başlatılıyor... (Geçmiş değişti veya ilk mesaj)`);
       activeSessionMessages = null;

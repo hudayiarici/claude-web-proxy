@@ -110,7 +110,9 @@ function parseToolCalls(text, rawHtml = '') {
         jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
         const data = JSON.parse(jsonStr);
         if (data.name && data.input !== undefined) results.push(data);
-      } catch (_) {}
+      } catch (e) {
+        console.log("❌ HTML Regex JSON Parse Hatası:", e.message, "\nRaw Text:", match[1].substring(0, 300));
+      }
     }
     if (results.length > 0) return results;
   }
@@ -137,13 +139,15 @@ function parseToolCalls(text, rawHtml = '') {
           try {
             const jsonStr = text.substring(start, i + 1);
             // Literal newline bug fix
-            const safeJsonStr = jsonStr.replace(/\n/g, '\\n').replace(/\r/g, '');
+            const safeJsonStr = jsonStr.replace(/\n/g, '\\n').replace(/\r/g, '').replace(/\t/g, '\\t');
             const data = JSON.parse(safeJsonStr);
             // Bulunan JSON bir tool objesi formatındaysa kabul et
             if (data && data.name && data.input !== undefined) {
               results.push(data);
             }
-          } catch(e) {}
+          } catch(e) {
+            console.log("❌ Fallback JSON Parse Hatası:", e.message, "\nSafe Text:", text.substring(start, start + 300));
+          }
           start = -1;
         } else if (depth < 0) {
           depth = 0; // Hatalı kapanmış süslüler için sıfırla
@@ -405,13 +409,11 @@ app.post('/v1/messages', async (req, res) => {
 
     while (stableCount < maxStable) {
       const currentText = await browserPage.evaluate(() => {
-        // Geniş selector — claude.ai class değişirse de çalışsın
+        // Sadece ana AssistantMessage konteynerlarını hedef al ki parçalanmış (tool + metin) mesajlar kaybolmasın
         const selectors = [
-          '.font-claude-response-body',
           '[data-testid="assistant-message"]',
-          '[class*="claude-response"]',
           '[class*="AssistantMessage"]',
-          '[class*="prose"]',
+          '.font-claude-response-body' // Fallback
         ];
         let msgs = [];
         for (const sel of selectors) {
@@ -451,12 +453,11 @@ app.post('/v1/messages', async (req, res) => {
     
     // ── GÜVENLİ METİN OKUMA: Streaming esnasındaki Markdown kesilmelerini önlemek için en son halini alıyoruz
     const finalDomData = await browserPage.evaluate(() => {
+        // Ana konteyneri alıyoruz ki mesajın tool kısmı kaybolmasın
         const selectors = [
-          '.font-claude-response-body',
           '[data-testid="assistant-message"]',
-          '[class*="claude-response"]',
           '[class*="AssistantMessage"]',
-          '[class*="prose"]',
+          '.font-claude-response-body' // Fallback
         ];
         let msgs = [];
         for (const sel of selectors) {

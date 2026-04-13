@@ -93,9 +93,11 @@ function hasRealContent(messages) {
   return cleaned.length > 0;
 }
 
-// ─── FIX 4: Birden fazla <tool_call> parse et ──────────────────────────────
+// ─── FIX 4: Birden fazla <tool_call> parse et ve Esnek JSON Fallback ───────
 function parseToolCalls(text) {
   const results = [];
+  
+  // 1. Önce kurala uygun <tool_call> taglerini ayıklayalım
   const regex = /<tool_call>([\s\S]*?)<\/tool_call>/g;
   let match;
   while ((match = regex.exec(text)) !== null) {
@@ -104,6 +106,46 @@ function parseToolCalls(text) {
       if (data.name && data.input !== undefined) results.push(data);
     } catch (_) {}
   }
+  
+  // Eğer bulduysak direkt dön (Çoğunlukla bu çalışır)
+  if (results.length > 0) return results;
+
+  // 2. Fallback: Claude bazen tag'i unutur veya tarayıcı `<tool_call>` HTML tag'i 
+  // sandığı için innerText'te göstermez. Sadece saf JSON varsa onu bulalım.
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escape = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (escape) { escape = false; continue; }
+    if (char === '\\') { escape = true; continue; }
+    if (char === '"') { inString = !inString; continue; }
+
+    if (!inString) {
+      if (char === '{') {
+        if (depth === 0) start = i;
+        depth++;
+      } else if (char === '}') {
+        depth--;
+        if (depth === 0 && start !== -1) {
+          try {
+            const jsonStr = text.substring(start, i + 1);
+            const data = JSON.parse(jsonStr);
+            // Bulunan JSON bir tool objesi formatındaysa kabul et
+            if (data && data.name && data.input !== undefined) {
+              results.push(data);
+            }
+          } catch(e) {}
+          start = -1;
+        } else if (depth < 0) {
+          depth = 0; // Hatalı kapanmış süslüler için sıfırla
+        }
+      }
+    }
+  }
+
   return results;
 }
 

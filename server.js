@@ -143,7 +143,23 @@ function parseToolCalls(text, rawHtml = '') {
         }
       }
     }
-    if (results.length > 0) return results;
+    const filtered = results.filter(t => {
+      if (!t || !t.name || !t.input) return false;
+      const cmd = t.input.command ? t.input.command.trim() : "";
+      const fp = t.input.file_path ? t.input.file_path.trim() : "";
+      const p = t.input.path ? t.input.path.trim() : "";
+      const pat = t.input.pattern ? t.input.pattern.trim() : "";
+      const cont = t.input.content ? t.input.content.trim() : "";
+
+      if (t.name === "Bash" && (cmd === "komut" || cmd === "mkdir -p hudayi")) return false;
+      if (t.name === "Read" && fp.includes("/yol/dosya")) return false;
+      if (t.name === "Write" && (fp.includes("/yol/dosya") || fp.includes("hudayi/arici.txt") || cont === "harici")) return false;
+      if (t.name === "Edit" && fp.includes("/yol")) return false;
+      if (t.name === "Glob" && (pat === "*.js" || p.includes("/yol"))) return false;
+      if (t.name === "Grep" && (pat === "ara" || p.includes("/yol"))) return false;
+      return true;
+    });
+    if (filtered.length > 0) return filtered;
   }
 
   // 2. Fallback: Sadece saf JSON varsa onu bulalım. Açık metinde (text) aramak daha güvenlidir.
@@ -193,16 +209,20 @@ function parseToolCalls(text, rawHtml = '') {
     }
   }
 
-  // Filtre: Claude bazen kuralları tekrar eder (Örn: "Anladım, command:komut..."). 
-  // O agresif JSON çıkarıcı bu örnekleri gerçek komut sanmasın!
   const finalResults = results.filter(t => {
      if (!t || !t.name || !t.input) return false;
-     if (t.name === "Bash" && (t.input.command === "komut" || t.input.command === "mkdir -p hudayi")) return false;
-     if (t.name === "Read" && t.input.file_path === "/yol/dosya") return false;
-     if (t.name === "Write" && (t.input.file_path === "/yol/dosya" || t.input.file_path === "hudayi/arici.txt" || t.input.content === "harici")) return false;
-     if (t.name === "Edit" && t.input.file_path === "/yol") return false;
-     if (t.name === "Glob" && (t.input.pattern === "*.js" || t.input.path === "/yol")) return false;
-     if (t.name === "Grep" && (t.input.pattern === "ara" || t.input.path === "/yol")) return false;
+     const cmd = t.input.command ? t.input.command.trim() : "";
+     const fp = t.input.file_path ? t.input.file_path.trim() : "";
+     const p = t.input.path ? t.input.path.trim() : "";
+     const pat = t.input.pattern ? t.input.pattern.trim() : "";
+     const cont = t.input.content ? t.input.content.trim() : "";
+
+     if (t.name === "Bash" && (cmd === "komut" || cmd === "mkdir -p hudayi")) return false;
+     if (t.name === "Read" && fp.includes("/yol/dosya")) return false;
+     if (t.name === "Write" && (fp.includes("/yol/dosya") || fp.includes("hudayi/arici.txt") || cont === "harici")) return false;
+     if (t.name === "Edit" && fp.includes("/yol")) return false;
+     if (t.name === "Glob" && (pat === "*.js" || p.includes("/yol"))) return false;
+     if (t.name === "Grep" && (pat === "ara" || p.includes("/yol"))) return false;
      return true;
   });
 

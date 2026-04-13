@@ -129,9 +129,32 @@ function parseToolCalls(text, rawHtml = '') {
     while ((match = regex.exec(target)) !== null) {
       let jsonStr = match[1].trim();
       jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+      
+      const fixCStringNewlines = (code) => {
+        if (typeof code !== 'string') return code;
+        let inString = false;
+        let escape = false;
+        let result = '';
+        for (let i = 0; i < code.length; i++) {
+          const char = code[i];
+          if (escape) { result += char; escape = false; continue; }
+          if (char === '\\') { result += '\\'; escape = true; continue; }
+          if (char === '"') { inString = !inString; result += '"'; continue; }
+          if (inString && char === '\n') {
+            result += '\\n'; // Hatalı C string'ini onar
+          } else {
+            result += char;
+          }
+        }
+        return result;
+      };
+
       try {
         const data = JSON.parse(jsonStr);
-        if (data.name && data.input !== undefined) results.push(data);
+        if (data.name && data.input !== undefined) {
+           if (data.input.content) data.input.content = fixCStringNewlines(data.input.content);
+           results.push(data);
+        }
       } catch (e) {
         console.log("❌ HTML Regex JSON Parse Hatası:", e.message, "-> Kurtarmaya çalışılıyor...");
         const recovered = extractEmergency(jsonStr);
@@ -188,6 +211,18 @@ function parseToolCalls(text, rawHtml = '') {
             const data = JSON.parse(safeJsonStr);
             // Bulunan JSON bir tool objesi formatındaysa kabul et
             if (data && data.name && data.input !== undefined) {
+              if (data.input.content) {
+                let inString = false, escape = false, result = '';
+                for (let j = 0; j < data.input.content.length; j++) {
+                  const char = data.input.content[j];
+                  if (escape) { result += char; escape = false; continue; }
+                  if (char === '\\') { result += '\\'; escape = true; continue; }
+                  if (char === '"') { inString = !inString; result += '"'; continue; }
+                  if (inString && char === '\n') result += '\\n';
+                  else result += char;
+                }
+                data.input.content = result;
+              }
               results.push(data);
             }
           } catch(e) {

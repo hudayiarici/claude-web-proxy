@@ -476,9 +476,36 @@ app.post('/v1/messages', async (req, res) => {
            }
         }
         
+        let rawMarkdown = null;
+        try {
+           const getReactProps = (el) => {
+              const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+              return key ? el[key] : null;
+           };
+           if (bodies.length > 0) {
+              const markdownParts = [];
+              for (const body of bodies) {
+                 let fiber = getReactProps(body);
+                 for (let i = 0; i < 5; i++) {
+                    if (!fiber) break;
+                    if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') {
+                       markdownParts.push(fiber.pendingProps.children);
+                       break;
+                    }
+                    if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') {
+                       markdownParts.push(fiber.memoizedProps.children);
+                       break;
+                    }
+                    fiber = fiber.return;
+                 }
+              }
+              if (markdownParts.length > 0) rawMarkdown = markdownParts.join('\n\n');
+           }
+        } catch(e) {}
+
         const clone = container.cloneNode(true);
         clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
-        return clone.innerText.trim();
+        return rawMarkdown ? rawMarkdown.trim() : clone.innerText.trim();
       });
 
       if (currentText.length > lastLength) {
@@ -529,10 +556,48 @@ app.post('/v1/messages', async (req, res) => {
            }
         }
 
-        const clone = container.cloneNode(true);
-        clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
+        // React Fiber Ağacından orijinal Markdown metnini çalma (Tam veri bütünlüğü için)
+        // Çünkü innerText ile alırsak ReactMarkdown C kodundaki /n ve " kaçışlarını siliyor.
+        let rawMarkdown = null;
+        try {
+           const getReactProps = (el) => {
+              const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+              return key ? el[key] : null;
+           };
+           
+           // Tüm font-claude-response-body elementlerini dolaş ve içeriklerini birleştir
+           if (bodies.length > 0) {
+              const markdownParts = [];
+              for (const body of bodies) {
+                 let fiber = getReactProps(body);
+                 let textFound = false;
+                 // Üst parentlara çıkıp 'children' veya 'content' içinde asıl raw metni arıyoruz
+                 for (let i = 0; i < 5; i++) {
+                    if (!fiber) break;
+                    if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') {
+                       markdownParts.push(fiber.pendingProps.children);
+                       textFound = true;
+                       break;
+                    }
+                    if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') {
+                       markdownParts.push(fiber.memoizedProps.children);
+                       textFound = true;
+                       break;
+                    }
+                    fiber = fiber.return;
+                 }
+                 // Eğer bulamazsak fallback olarak innerText deneyeceğiz sonra
+              }
+              if (markdownParts.length > 0) {
+                 rawMarkdown = markdownParts.join('\n\n');
+              }
+           }
+        } catch(e) {}
+
+        const finalRawText = rawMarkdown ? rawMarkdown.trim() : clone.innerText.trim();
+
         return { 
-          text: clone.innerText.trim(), 
+          text: finalRawText, 
           html: clone.innerHTML 
         };
     });

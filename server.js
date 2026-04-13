@@ -336,22 +336,12 @@ app.post('/v1/messages', async (req, res) => {
       if (currentText.length > lastLength) {
         emptyCount = 0;
         const newPart = currentText.substring(lastLength);
-        fullResponse += newPart;
         lastLength = currentText.length;
         stableCount = 0;
         process.stdout.write(newPart);
-
-        if (!currentText.includes('<tool_call>') && stream && !res.writableEnded) {
-          if (!textBlockOpened) {
-            res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
-            textBlockOpened = true;
-          }
-          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: newPart } })}\n\n`);
-        }
       } else if (currentText.length > 0) {
         stableCount++;
       } else {
-        // Yanıt yok — maxEmpty'e ulaşınca döngüden çık
         emptyCount++;
         if (emptyCount >= maxEmpty) {
           console.log('⚠️ 15s boyunca yanıt gelmedi, döngüden çıkılıyor...');
@@ -366,11 +356,32 @@ app.post('/v1/messages', async (req, res) => {
 
       await new Promise(r => setTimeout(r, 400));
     }
+    
+    // ── GÜVENLİ METİN OKUMA: Streaming esnasındaki Markdown kesilmelerini önlemek için en son halini alıyoruz
+    const finalText = await browserPage.evaluate(() => {
+        const selectors = [
+          '.font-claude-response-body',
+          '[data-testid="assistant-message"]',
+          '[class*="claude-response"]',
+          '[class*="AssistantMessage"]',
+          '[class*="prose"]',
+        ];
+        let msgs = [];
+        for (const sel of selectors) {
+          msgs = Array.from(document.querySelectorAll(sel));
+          if (msgs.length > 0) break;
+        }
+        if (msgs.length === 0) return '';
+        const last = msgs[msgs.length - 1];
+        const clone = last.cloneNode(true);
+        clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
+        return clone.innerText.trim();
+    });
 
-    console.log(`\n✅ Yanıt Tamamlandı (${fullResponse.length} char)`);
+    console.log(`\n✅ Yanıt Tamamlandı (${finalText.length} char)`);
 
     // ── FIX 4: Tüm tool call'ları parse et ──────────────────────────────
-    const toolCalls = parseToolCalls(fullResponse);
+    const toolCalls = parseToolCalls(finalText);
 
     if (toolCalls.length > 0 && tools.length > 0) {
       cleanup();
@@ -388,9 +399,9 @@ app.post('/v1/messages', async (req, res) => {
     } else {
       // Normal text yanıt
       if (stream && !res.writableEnded) {
-        sendTextSSE(res, requestedModel, fullResponse, textBlockOpened);
+        sendTextSSE(res, requestedModel, finalText, false); // false = stream etmedik, tümünü şimdi gönder
       } else if (!res.writableEnded) {
-        res.json({ id: 'msg_' + Date.now(), type: 'message', content: [{ type: 'text', text: fullResponse }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
+        res.json({ id: 'msg_' + Date.now(), type: 'message', content: [{ type: 'text', text: finalText }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
       }
       cleanup();
     }

@@ -104,11 +104,21 @@ function parseToolCalls(text, rawHtml = '') {
   const targets = [rawHtml, text];
   for (const target of targets) {
     const extractEmergency = (toolText) => {
+      const unescapeFn = (str) => {
+        if (!str) return str;
+        return str
+            .replace(/\\n/g, '\n')
+            .replace(/\\r/g, '\r')
+            .replace(/\\t/g, '\t')
+            .replace(/\\"/g, '"')
+            .replace(/\\\\/g, '\\');
+      };
+
       let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
-      if (match) return { name: "Write", input: { file_path: match[1], content: match[2] } };
+      if (match) return { name: "Write", input: { file_path: match[1], content: unescapeFn(match[2]) } };
       
       match = toolText.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
-      if (match) return { name: "Bash", input: { command: match[1] } };
+      if (match) return { name: "Bash", input: { command: unescapeFn(match[1]) } };
       
       match = toolText.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
       if (match) return { name: "Read", input: { file_path: match[1] } };

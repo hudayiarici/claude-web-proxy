@@ -97,57 +97,59 @@ function hasRealContent(messages) {
 function parseToolCalls(text, rawHtml = '') {
   const results = [];
   
+  const unescapeFn = (str) => {
+    if (!str) return str;
+    return str
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '\r')
+        .replace(/\\t/g, '\t')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
+  };
+
+  const extractEmergency = (toolText) => {
+    let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
+    if (match) return { name: "Write", input: { file_path: match[1], content: unescapeFn(match[2]) } };
+    
+    match = toolText.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
+    if (match) return { name: "Bash", input: { command: unescapeFn(match[1]) } };
+    
+    match = toolText.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
+    if (match) return { name: "Read", input: { file_path: match[1] } };
+    
+    return null;
+  };
+
+  const fixCStringNewlines = (code) => {
+    if (typeof code !== 'string') return code;
+    let inString = false;
+    let escape = false;
+    let result = '';
+    for (let i = 0; i < code.length; i++) {
+      const char = code[i];
+      if (escape) { result += char; escape = false; continue; }
+      if (char === '\\') { result += '\\'; escape = true; continue; }
+      if (char === '"') { inString = !inString; result += '"'; continue; }
+      if (inString && char === '\n') {
+        result += '\\n'; // Hatalı C string'ini onar
+      } else {
+        result += char;
+      }
+    }
+    return result;
+  };
+
   // 1. Önce kurala uygun <tool_call> taglerini HTML içinden ayıklayalım (tarayıcı innerText'te silebilir!)
   const regex = /(?:<|&lt;)tool_call(?:>|&gt;)([\s\S]*?)(?:<|&lt;)\/tool_call(?:>|&gt;)/g;
   let match;
   // Hem rawHtml hem text üstünde arayalım
   const targets = [rawHtml, text];
   for (const target of targets) {
-    const extractEmergency = (toolText) => {
-      const unescapeFn = (str) => {
-        if (!str) return str;
-        return str
-            .replace(/\\n/g, '\n')
-            .replace(/\\r/g, '\r')
-            .replace(/\\t/g, '\t')
-            .replace(/\\"/g, '"')
-            .replace(/\\\\/g, '\\');
-      };
-
-      let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
-      if (match) return { name: "Write", input: { file_path: match[1], content: unescapeFn(match[2]) } };
-      
-      match = toolText.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
-      if (match) return { name: "Bash", input: { command: unescapeFn(match[1]) } };
-      
-      match = toolText.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
-      if (match) return { name: "Read", input: { file_path: match[1] } };
-      
-      return null;
-    };
 
     while ((match = regex.exec(target)) !== null) {
       let jsonStr = match[1].trim();
       jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-      
-      const fixCStringNewlines = (code) => {
-        if (typeof code !== 'string') return code;
-        let inString = false;
-        let escape = false;
-        let result = '';
-        for (let i = 0; i < code.length; i++) {
-          const char = code[i];
-          if (escape) { result += char; escape = false; continue; }
-          if (char === '\\') { result += '\\'; escape = true; continue; }
-          if (char === '"') { inString = !inString; result += '"'; continue; }
-          if (inString && char === '\n') {
-            result += '\\n'; // Hatalı C string'ini onar
-          } else {
-            result += char;
-          }
-        }
-        return result;
-      };
+
 
       try {
         const data = JSON.parse(jsonStr);

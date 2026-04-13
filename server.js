@@ -1,0 +1,426 @@
+const express = require('express');
+const cors = require('cors');
+const { launchBrowser } = require('./scraper');
+
+const app = express();
+const port = 4000;
+
+app.use(cors());
+app.use(express.json({ limit: '50mb' }));
+
+let browserPage = null;
+let isBusy = false;
+const processedTextSet = new Set();
+
+const FAKE_USAGE = { input_tokens: 100, output_tokens: 100 };
+
+// ─── FIX 7: Tool result içeriğini güvenli string'e çevir ───────────────────
+function extractToolResultText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(c => c.text || JSON.stringify(c)).join('');
+  if (content?.text) return content.text;
+  return JSON.stringify(content);
+}
+
+// ─── Konuşma geçmişini prompt'a çevir — talimat BAŞA gelir ─────────────────
+function buildPrompt(messages, tools) {
+  const hasTool = tools && tools.length > 0;
+
+  // Talimat en başa — claude.ai conversation'dan önce görsün
+  const preamble = hasTool ? `Sen Claude Code CLI aracının AI motorusun. Kullanıcı komutlarını Claude Code üzerinden gönderiyor; senin verdiğin <tool_call> blokları Claude Code tarafından kullanıcının bilgisayarında çalıştırılıyor.
+
+ZORUNLU KURAL: Dosya/klasör/komut/arama gerektiren her istekte SADECE <tool_call> formatını kullan. "Yapıyorum", "Oluşturuyorum" gibi metin YAZMA. Araç sonucu görmeden "tamamlandı" deme. <tool_call> yazdıktan sonra başka metin ekleme.
+
+ARAÇLAR VE FORMAT:
+<tool_call>{"name":"Bash","input":{"command":"komut"}}</tool_call>
+<tool_call>{"name":"Read","input":{"file_path":"/yol/dosya"}}</tool_call>
+<tool_call>{"name":"Write","input":{"file_path":"/yol/dosya","content":"içerik"}}</tool_call>
+<tool_call>{"name":"Edit","input":{"file_path":"/yol","old_string":"eski","new_string":"yeni"}}</tool_call>
+<tool_call>{"name":"Glob","input":{"pattern":"*.js","path":"/yol"}}</tool_call>
+<tool_call>{"name":"Grep","input":{"pattern":"ara","path":"/yol"}}</tool_call>
+<tool_call>{"name":"WebSearch","input":{"query":"terim"}}</tool_call>
+<tool_call>{"name":"WebFetch","input":{"url":"https://..."}}</tool_call>
+
+ÖRNEK — "hudayi klasörü oluştur, içine arici.txt yaz, içine harici yaz":
+<tool_call>{"name":"Bash","input":{"command":"mkdir -p hudayi"}}</tool_call>
+<tool_call>{"name":"Write","input":{"file_path":"hudayi/arici.txt","content":"harici"}}</tool_call>
+
+Araç gerekmiyorsa (sohbet, açıklama) düz metin yaz.
+
+---
+KONUŞMA:
+` : '';
+
+  const lines = [];
+  for (const msg of messages) {
+    const role = msg.role === 'user' ? 'Kullanıcı' : 'Sen';
+    if (typeof msg.content === 'string') {
+      const cleaned = msg.content.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+      if (cleaned) lines.push(`${role}: ${cleaned}`);
+    } else if (Array.isArray(msg.content)) {
+      for (const c of msg.content) {
+        if (c.type === 'text') {
+          const cleaned = (c.text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+          if (cleaned) lines.push(`${role}: ${cleaned}`);
+        } else if (c.type === 'tool_use') {
+          lines.push(`Sen araç çağırdın: ${c.name}(${JSON.stringify(c.input)})`);
+        } else if (c.type === 'tool_result') {
+          const resultText = extractToolResultText(c.content);
+          const errTag = c.is_error ? ' [HATA]' : '';
+          lines.push(`Araç sonucu${errTag}: ${resultText || '(boş)'}`);
+        }
+      }
+    }
+  }
+
+  return preamble + lines.join('\n');
+}
+
+// ─── FIX 3: Mesajda system-reminder dışında gerçek içerik var mı? ───────────
+function hasRealContent(messages) {
+  const last = messages[messages.length - 1];
+  if (!last) return false;
+  const getText = (content) => {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) return content.map(c => c.text || '').join('');
+    return content?.text || '';
+  };
+  const raw = getText(last.content);
+  const cleaned = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  // tool_result veya tool_use varsa gerçek içerik var
+  if (Array.isArray(last.content) && last.content.some(c => c.type === 'tool_result' || c.type === 'tool_use')) return true;
+  return cleaned.length > 0;
+}
+
+// ─── FIX 4: Birden fazla <tool_call> parse et ──────────────────────────────
+function parseToolCalls(text) {
+  const results = [];
+  const regex = /<tool_call>([\s\S]*?)<\/tool_call>/g;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    try {
+      const data = JSON.parse(match[1].trim());
+      if (data.name && data.input !== undefined) results.push(data);
+    } catch (_) {}
+  }
+  return results;
+}
+
+// ─── FIX 1: Tip belli olunca content_block gönder (önceden değil) ──────────
+function sendTextSSE(res, requestedModel, fullText, streamed) {
+  if (res.writableEnded) return;
+  const usage = { output_tokens: Math.ceil((fullText || '').length / 4) || 1 };
+  if (!streamed) {
+    // Hiç stream edilmediyse şimdi gönder
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+    if (fullText) {
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: fullText } })}\n\n`);
+    }
+  }
+  res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+  res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage })}\n\n`);
+  res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+  res.end();
+}
+
+function sendToolUseSSE(res, requestedModel, toolCalls) {
+  if (res.writableEnded) return;
+  // FIX 1: tool_use tipiyle content_block aç — text bloğu açmadan
+  toolCalls.forEach((tc, i) => {
+    const toolId = 'toolu_' + Date.now() + '_' + i;
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: toolId, name: tc.name, input: {} } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(tc.input) } })}\n\n`);
+    res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`);
+    console.log(`🔧 tool_use[${i}]: ${tc.name}(${JSON.stringify(tc.input).substring(0, 80)})`);
+  });
+  res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: FAKE_USAGE })}\n\n`);
+  res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+  res.end();
+}
+
+function sendEmptySSE(res, requestedModel) {
+  if (res.writableEnded) return;
+  const msgId = 'msg_empty_' + Date.now();
+  res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: requestedModel, content: [], stop_reason: null, usage: FAKE_USAGE } })}\n\n`);
+  res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+  res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: ' ' } })}\n\n`);
+  res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+  res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: FAKE_USAGE })}\n\n`);
+  res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+  res.end();
+}
+
+app.get('/v1/models', (req, res) => {
+  res.json({ data: [{ id: 'harici', object: 'model', created: 1700000000, owned_by: 'anthropic' }] });
+});
+
+let browserReady = false;
+
+app.post('/v1/messages', async (req, res) => {
+  let waitCount = 0;
+  while (!browserReady && waitCount < 20) {
+    await new Promise(r => setTimeout(r, 1000));
+    waitCount++;
+  }
+
+  const { messages, stream } = req.body;
+  const tools = req.body.tools || [];
+  const requestedModel = req.body.model || 'harici';
+
+  const fullPrompt = buildPrompt(messages, tools);
+  const lastMsg = messages[messages.length - 1].content;
+  const dedupKey = (typeof lastMsg === 'string' ? lastMsg : JSON.stringify(lastMsg)) + '_len_' + messages.length;
+
+  // ── Dahili Claude Code istekleri ─────────────────────────────────────────
+  if (fullPrompt.includes('Generate a concise') && fullPrompt.includes('title')) {
+    console.log('⚡ Session title bypass');
+    return res.json({ content: [{ type: 'text', text: '{"title": "Chat"}' }], role: 'assistant', model: requestedModel });
+  }
+  if (fullPrompt.includes('Write a short summary label') && fullPrompt.includes('Tools completed')) {
+    console.log('⚡ Tool summary bypass');
+    return res.json({ content: [{ type: 'text', text: 'Completed' }], role: 'assistant', model: requestedModel });
+  }
+
+  // ── İLK HAM MESAJI ATLA — Claude Code her turn'da 2 request atar ───────────
+  // 1. Ham: messages=[{role:"user", content:"selam"}]  ← system-reminder YOK → ack
+  // 2. Gerçek: aynı mesaj ama <system-reminder> eklenmiş → işle
+  // tool_result varsa bu 2. değil, tool sonucu → also işle
+  const lastContent = messages[messages.length - 1]?.content;
+  const lastRawText = (typeof lastContent === 'string' ? lastContent
+    : Array.isArray(lastContent) ? lastContent.map(c => c.text || '').join('')
+    : lastContent?.text || '');
+  const hasSystemReminder = lastRawText.includes('<system-reminder');
+  const hasToolResult = Array.isArray(lastContent) &&
+    lastContent.some(c => c.type === 'tool_result');
+  const isFirstRawRequest = !hasSystemReminder && !hasToolResult &&
+    messages[messages.length - 1]?.role === 'user';
+
+  if (isFirstRawRequest) {
+    console.log(`⚡ İlk ham mesaj → ack (system-reminder versiyonu gelecek)`);
+    if (stream) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      return sendEmptySSE(res, requestedModel);
+    }
+    return res.json({ id: 'msg_raw_ack', type: 'message', content: [{ type: 'text', text: ' ' }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
+  }
+
+
+  // ── Dedup ────────────────────────────────────────────────────────────────
+  if (processedTextSet.has(dedupKey) && isBusy) {
+    console.log(`⏳ Retry bekletiliyor: ${dedupKey.substring(0, 30)}...`);
+    while (isBusy) { await new Promise(r => setTimeout(r, 1000)); }
+    if (!res.writableEnded) {
+      if (stream) return res.end();
+      return res.json({ id: 'msg_retry_done', content: [], role: 'assistant', stop_reason: 'end_turn' });
+    }
+    return;
+  }
+  processedTextSet.add(dedupKey);
+
+  // ── FIX 1: Stream başlangıcı — SADECE message_start + ping ───────────────
+  // content_block_start'ı yanıtı gördükten SONRA gönderiyoruz (tip belli olunca)
+  let pingInterval = null;
+  if (stream) {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    const msgId = 'msg_' + Date.now();
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: requestedModel, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 0 } } })}\n\n`);
+    pingInterval = setInterval(() => {
+      if (!res.writableEnded) res.write(`event: ping\ndata: ${JSON.stringify({ type: 'ping' })}\n\n`);
+    }, 3000);
+  }
+
+  while (isBusy) { await new Promise(r => setTimeout(r, 500)); }
+  isBusy = true;
+
+  const cleanup = () => {
+    if (pingInterval) clearInterval(pingInterval);
+    setTimeout(() => { processedTextSet.delete(dedupKey); }, 30000);
+    isBusy = false;
+  };
+
+  try {
+    if (!browserPage) throw new Error('Browser not ready');
+    console.log(`📥 İşleniyor: ${dedupKey.substring(0, 50)}...`);
+    if (tools.length > 0) {
+      const lastRole = messages[messages.length - 1]?.role;
+      const hasToolResult = Array.isArray(messages[messages.length - 1]?.content) &&
+        messages[messages.length - 1].content.some(c => c.type === 'tool_result');
+      console.log(`🔧 ${tools.length} tool, last role: ${lastRole}, tool_result: ${hasToolResult}`);
+    }
+
+    // ── FIX 5: Hata recovery — 2 deneme ──────────────────────────────────
+    let navigated = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await browserPage.goto('https://claude.ai/new', { timeout: 60000 });
+        navigated = true;
+        break;
+      } catch (e) {
+        console.log(`⚠️ Navigasyon hatası (deneme ${attempt + 1}): ${e.message}`);
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    }
+    if (!navigated) throw new Error('claude.ai/new açılamadı');
+
+    const editorSelector = 'div[contenteditable="true"]';
+    await browserPage.waitForSelector(editorSelector, { timeout: 15000 });
+    await browserPage.click(editorSelector);
+    await browserPage.keyboard.down('Control');
+    await browserPage.keyboard.press('A');
+    await browserPage.keyboard.up('Control');
+    await browserPage.keyboard.press('Backspace');
+
+    // Clipboard paste — insertText'te '<' '>' bozulabilir
+    await browserPage.evaluate(async (text) => {
+      await navigator.clipboard.writeText(text);
+    }, fullPrompt);
+    await browserPage.keyboard.down('Control');
+    await browserPage.keyboard.press('v');
+    await browserPage.keyboard.up('Control');
+
+    await new Promise(r => setTimeout(r, 500));
+    await browserPage.keyboard.press('Enter');
+    console.log('⬆️  Gönderildi, yanıt bekleniyor...');
+
+    // Yanıtın başlamasını bekle
+    try {
+      await browserPage.waitForFunction(() => {
+        const stopBtn = document.querySelector('button[aria-label*="Stop"], button[aria-label*="Durdur"], button[aria-label*="Interrupt"]');
+        const msgs = document.querySelectorAll('.font-claude-response-body, [data-testid="assistant-message"]');
+        return !!stopBtn || msgs.length > 0;
+      }, { timeout: 15000 });
+      console.log('📡 Yanıt başladı, okunuyor...');
+    } catch (e) {
+      console.log('⚠️ Yanıt başlangıcı tespit edilemedi...');
+    }
+
+    // ── Streaming döngüsü ────────────────────────────────────────────────
+    let lastLength = 0;
+    let fullResponse = '';
+    let stableCount = 0;
+    let emptyCount = 0;    // Yanıt hiç gelmezse çıkış güvencesi
+    const maxStable = 8;
+    const maxEmpty = 37;   // 37 × 400ms ≈ 15 saniye yanıtsızlıkta çık
+    let textBlockOpened = false;
+
+    while (stableCount < maxStable) {
+      const currentText = await browserPage.evaluate(() => {
+        // Geniş selector — claude.ai class değişirse de çalışsın
+        const selectors = [
+          '.font-claude-response-body',
+          '[data-testid="assistant-message"]',
+          '[class*="claude-response"]',
+          '[class*="AssistantMessage"]',
+          '[class*="prose"]',
+        ];
+        let msgs = [];
+        for (const sel of selectors) {
+          msgs = Array.from(document.querySelectorAll(sel));
+          if (msgs.length > 0) break;
+        }
+        if (msgs.length === 0) return '';
+        const last = msgs[msgs.length - 1];
+        const clone = last.cloneNode(true);
+        clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
+        return clone.innerText.trim();
+      });
+
+      if (currentText.length > lastLength) {
+        emptyCount = 0;
+        const newPart = currentText.substring(lastLength);
+        fullResponse += newPart;
+        lastLength = currentText.length;
+        stableCount = 0;
+        process.stdout.write(newPart);
+
+        if (!currentText.includes('<tool_call>') && stream && !res.writableEnded) {
+          if (!textBlockOpened) {
+            res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+            textBlockOpened = true;
+          }
+          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: newPart } })}\n\n`);
+        }
+      } else if (currentText.length > 0) {
+        stableCount++;
+      } else {
+        // Yanıt yok — maxEmpty'e ulaşınca döngüden çık
+        emptyCount++;
+        if (emptyCount >= maxEmpty) {
+          console.log('⚠️ 15s boyunca yanıt gelmedi, döngüden çıkılıyor...');
+          break;
+        }
+      }
+
+      const isGenerating = await browserPage.evaluate(() =>
+        !!document.querySelector('button[aria-label*="Stop"], button[aria-label*="Durdur"], button[aria-label*="Interrupt"]')
+      );
+      if (!isGenerating && currentText.length > 0) stableCount += 2;
+
+      await new Promise(r => setTimeout(r, 400));
+    }
+
+    console.log(`\n✅ Yanıt Tamamlandı (${fullResponse.length} char)`);
+
+    // ── FIX 4: Tüm tool call'ları parse et ──────────────────────────────
+    const toolCalls = parseToolCalls(fullResponse);
+
+    if (toolCalls.length > 0 && tools.length > 0) {
+      cleanup();
+      if (stream && !res.writableEnded) {
+        sendToolUseSSE(res, requestedModel, toolCalls);
+      } else if (!stream && !res.writableEnded) {
+        const content = toolCalls.map((tc, i) => ({
+          type: 'tool_use',
+          id: 'toolu_' + Date.now() + '_' + i,
+          name: tc.name,
+          input: tc.input
+        }));
+        res.json({ id: 'msg_' + Date.now(), type: 'message', role: 'assistant', model: requestedModel, content, stop_reason: 'tool_use', usage: FAKE_USAGE });
+      }
+    } else {
+      // Normal text yanıt
+      if (stream && !res.writableEnded) {
+        sendTextSSE(res, requestedModel, fullResponse, textBlockOpened);
+      } else if (!res.writableEnded) {
+        res.json({ id: 'msg_' + Date.now(), type: 'message', content: [{ type: 'text', text: fullResponse }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
+      }
+      cleanup();
+    }
+
+  } catch (error) {
+    console.error('❌ Hata:', error.message);
+    if (pingInterval) clearInterval(pingInterval);
+    if (!res.writableEnded) {
+      if (stream) {
+        // FIX 5: Hata durumunda da geçerli SSE formatı
+        if (!res.headersSent) {
+          res.setHeader('Content-Type', 'text/event-stream');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.setHeader('Connection', 'keep-alive');
+        }
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `Hata: ${error.message}` } })}\n\n`);
+        res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+        res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: FAKE_USAGE })}\n\n`);
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+        res.end();
+      } else {
+        res.status(500).send(error.message);
+      }
+    }
+    cleanup();
+  }
+});
+
+app.listen(port, '0.0.0.0', async () => {
+  console.log(`🚀 Proxy ready at http://localhost:${port}`);
+  const { page } = await launchBrowser();
+  browserPage = page;
+  browserPage.setDefaultTimeout(0);
+  browserReady = true;
+  console.log('✅ Ready.');
+});

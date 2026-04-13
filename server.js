@@ -169,6 +169,7 @@ app.post('/v1/messages', async (req, res) => {
   const requestedModel = req.body.model || 'harici';
 
   const tempFullPrompt = buildPrompt(messages, tools, false);
+  const lastMsg = messages[messages.length - 1]?.content || '';
   const dedupKey = (typeof lastMsg === 'string' ? lastMsg : JSON.stringify(lastMsg)) + '_len_' + messages.length;
 
   // ── Dahili Claude Code istekleri ve ARAÇSIZ mesajlar (Token Koruması) ───
@@ -253,11 +254,15 @@ app.post('/v1/messages', async (req, res) => {
     let diffMessages = [];
     
     if (activeSessionMessages && messages.length >= activeSessionMessages.length && activeSessionMessages.length > 0) {
-      const prevPrefix = JSON.stringify(activeSessionMessages);
-      const currPrefix = JSON.stringify(messages.slice(0, activeSessionMessages.length));
-      if (prevPrefix === currPrefix) {
+      // JSON.stringify yerine buildPrompt ile renderlenmiş metni karşılaştırıyoruz.
+      // Çünkü Claude Code geçmiş mesajlara 'cache_control' veya ufak gizli meta değişiklikleri ekleyebiliyor!
+      const prevStr = buildPrompt(activeSessionMessages, tools, false);
+      const currStr = buildPrompt(messages.slice(0, activeSessionMessages.length), tools, false);
+      if (prevStr === currStr) {
         reuseSession = true;
         diffMessages = messages.slice(activeSessionMessages.length);
+      } else {
+        console.log('⚠️ Geçmiş mesajların metni uyuşmadı. Yeni sekme açılacak.');
       }
     }
 

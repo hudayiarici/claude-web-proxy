@@ -11,6 +11,7 @@ app.use(express.json({ limit: '50mb' }));
 let browserPage = null;
 let isBusy = false;
 const processedTextSet = new Set();
+let activeSessionMessages = null; // Aktif kalıcı oturumun geçmişini izler
 
 const FAKE_USAGE = { input_tokens: 100, output_tokens: 100 };
 
@@ -23,8 +24,8 @@ function extractToolResultText(content) {
 }
 
 // ─── Konuşma geçmişini prompt'a çevir — talimat BAŞA gelir ─────────────────
-function buildPrompt(messages, tools) {
-  const hasTool = tools && tools.length > 0;
+function buildPrompt(messages, tools, includePreamble = true) {
+  const hasTool = tools && tools.length > 0 && includePreamble;
 
   // Talimat en başa — claude.ai conversation'dan önce görsün
   const preamble = hasTool ? `Sen Claude Code CLI aracının AI motorusun. Kullanıcı komutlarını Claude Code üzerinden gönderiyor; senin verdiğin <tool_call> blokları Claude Code tarafından kullanıcının bilgisayarında çalıştırılıyor.
@@ -167,18 +168,13 @@ app.post('/v1/messages', async (req, res) => {
   const tools = req.body.tools || [];
   const requestedModel = req.body.model || 'harici';
 
-  const fullPrompt = buildPrompt(messages, tools);
-  const lastMsg = messages[messages.length - 1].content;
+  const tempFullPrompt = buildPrompt(messages, tools, false);
   const dedupKey = (typeof lastMsg === 'string' ? lastMsg : JSON.stringify(lastMsg)) + '_len_' + messages.length;
 
   // ── Dahili Claude Code istekleri ve ARAÇSIZ mesajlar (Token Koruması) ───
-  // Eğer Claude Code hiç tool (araç) göndermemişse, bu ya arka plan başlık 
-  // oluşturma (title) işlemidir ya da sadece "selam" gibi basit bir moddur.
-  // Bunları claude.ai'a (tarayıcıya) KESİNLİKLE göndermiyoruz ki limit harcamasın!
   if (!tools || tools.length === 0) {
     console.log('⚡ Araçsız (ham) mesaj bypass ediliyor... (Limit harcanmadı)');
-    // Eğer başlık istiyorsa uygun JSON formatı dön
-    if (fullPrompt.includes('title')) {
+    if (tempFullPrompt.includes('title')) {
       return res.json({ content: [{ type: 'text', text: '{"title": "Chat"}' }], role: 'assistant', model: requestedModel });
     }
     // Aksi halde düz bir merhaba mesajı dönüp konuyu kapat, gerçek agent emri geldiğinde claude'a gidecek
@@ -243,32 +239,75 @@ app.post('/v1/messages', async (req, res) => {
   const cleanup = () => {
     if (pingInterval) clearInterval(pingInterval);
     setTimeout(() => { processedTextSet.delete(dedupKey); }, 30000);
+    // BAŞARILI yanıt verildiğinde aktif oturumu güncelliyoruz
+    activeSessionMessages = messages;
     isBusy = false;
   };
 
   try {
     if (!browserPage) throw new Error('Browser not ready');
     console.log(`📥 İşleniyor: ${dedupKey.substring(0, 50)}...`);
+
+    // ── Stateful (Kalıcı) Oturum Kontrolü ve Diff Çıkarma ──
+    let reuseSession = false;
+    let diffMessages = [];
+    
+    if (activeSessionMessages && messages.length >= activeSessionMessages.length && activeSessionMessages.length > 0) {
+      const prevPrefix = JSON.stringify(activeSessionMessages);
+      const currPrefix = JSON.stringify(messages.slice(0, activeSessionMessages.length));
+      if (prevPrefix === currPrefix) {
+        reuseSession = true;
+        diffMessages = messages.slice(activeSessionMessages.length);
+      }
+    }
+
+    let finalPromptText = '';
+    if (reuseSession) {
+      const filteredDiff = diffMessages.filter(m => m.role !== 'assistant');
+      console.log(`♻️ Mevcut oturum kullanılıyor. Eklenen yeni mesaj sayısı: ${filteredDiff.length}`);
+      finalPromptText = buildPrompt(filteredDiff, tools, false); // preamble yok
+    } else {
+      console.log(`🆕 Yeni oturum başlatılıyor... (Geçmiş değişti veya ilk mesaj)`);
+      activeSessionMessages = null;
+      finalPromptText = buildPrompt(messages, tools, true); // preamble var
+    }
+
+    // ── Gelişmiş Navigasyon ve Fallback ──────────────────────────────────
+    let navigated = false;
+    
+    // Input kutusu hala sayfada var mı kontrolü (Session patlamışsa /new'e düşürtürüz)
+    const hasInput = reuseSession ? await browserPage.evaluate(() => !!document.querySelector('div[contenteditable="true"]')) : false;
+
+    if (reuseSession && hasInput) {
+      navigated = true; // Zaten doğru sayfadayız ve input var
+    } else {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await browserPage.goto('https://claude.ai/new', { timeout: 60000 });
+          navigated = true;
+          break;
+        } catch (e) {
+          console.log(`⚠️ Navigasyon hatası (deneme ${attempt + 1}): ${e.message}`);
+          await new Promise(r => setTimeout(r, 2000));
+        }
+      }
+    }
+    
+    if (!navigated) throw new Error('Claude sayfası (yeni veya mevcut) açılamadı');
+
+    await new Promise(r => setTimeout(r, 2000));
+
+    // Gönderilecek yeni eylem yoksa boşluk atıp beklemesini önlüyoruz
+    if (finalPromptText.length === 0 && reuseSession) {
+      finalPromptText = " ";
+    }
+
     if (tools.length > 0) {
       const lastRole = messages[messages.length - 1]?.role;
       const hasToolResult = Array.isArray(messages[messages.length - 1]?.content) &&
         messages[messages.length - 1].content.some(c => c.type === 'tool_result');
       console.log(`🔧 ${tools.length} tool, last role: ${lastRole}, tool_result: ${hasToolResult}`);
     }
-
-    // ── FIX 5: Hata recovery — 2 deneme ──────────────────────────────────
-    let navigated = false;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await browserPage.goto('https://claude.ai/new', { timeout: 60000 });
-        navigated = true;
-        break;
-      } catch (e) {
-        console.log(`⚠️ Navigasyon hatası (deneme ${attempt + 1}): ${e.message}`);
-        await new Promise(r => setTimeout(r, 2000));
-      }
-    }
-    if (!navigated) throw new Error('claude.ai/new açılamadı');
 
     const editorSelector = 'div[contenteditable="true"]';
     await browserPage.waitForSelector(editorSelector, { timeout: 15000 });
@@ -281,7 +320,7 @@ app.post('/v1/messages', async (req, res) => {
     // Clipboard paste — insertText'te '<' '>' bozulabilir
     await browserPage.evaluate(async (text) => {
       await navigator.clipboard.writeText(text);
-    }, fullPrompt);
+    }, finalPromptText);
     await browserPage.keyboard.down('Control');
     await browserPage.keyboard.press('v');
     await browserPage.keyboard.up('Control');

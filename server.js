@@ -594,6 +594,9 @@ app.post('/v1/messages', async (req, res) => {
            }
         } catch(e) {}
 
+        const clone = container.cloneNode(true);
+        clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
+
         const finalRawText = rawMarkdown ? rawMarkdown.trim() : clone.innerText.trim();
 
         return { 

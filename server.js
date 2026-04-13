@@ -112,6 +112,7 @@ function parseToolCalls(text, rawHtml = '') {
         if (data.name && data.input !== undefined) results.push(data);
       } catch (e) {
         console.log("❌ HTML Regex JSON Parse Hatası:", e.message, "\nRaw Text:", match[1].substring(0, 300));
+        require('fs').writeFileSync('debug-json-fail.txt', "HTML REGEX FAIL:\n" + e.message + "\n\nHTML STR = " + match[1]);
       }
     }
     if (results.length > 0) return results;
@@ -147,6 +148,7 @@ function parseToolCalls(text, rawHtml = '') {
             }
           } catch(e) {
             console.log("❌ Fallback JSON Parse Hatası:", e.message, "\nSafe Text:", text.substring(start, start + 300));
+            require('fs').appendFileSync('debug-json-fail.txt', "\nFALLBACK FAIL:\n" + e.message + "\n\nTEXT =\n" + text.substring(start, i + 1));
           }
           start = -1;
         } else if (depth < 0) {
@@ -409,20 +411,23 @@ app.post('/v1/messages', async (req, res) => {
 
     while (stableCount < maxStable) {
       const currentText = await browserPage.evaluate(() => {
-        // Sadece ana AssistantMessage konteynerlarını hedef al ki parçalanmış (tool + metin) mesajlar kaybolmasın
-        const selectors = [
-          '[data-testid="assistant-message"]',
-          '[class*="AssistantMessage"]',
-          '.font-claude-response-body' // Fallback
-        ];
-        let msgs = [];
-        for (const sel of selectors) {
-          msgs = Array.from(document.querySelectorAll(sel));
-          if (msgs.length > 0) break;
+        const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+        if (bodies.length === 0) return '';
+        const lastBody = bodies[bodies.length - 1];
+        
+        let container = lastBody;
+        // 3 seviye yukarı çıkarsak (veya grid/flex kapsayıcısını bulursak) tüm mesajı yakalarız.
+        // Claude.ai'da genelde 2-3 seviye üstte tüm turn'ü kapsayan bir div vardır.
+        // Eğer bulamazsak bile parentNode.parentNode yapmak garantidir.
+        let tryLevels = 4;
+        while (container.parentElement && tryLevels > 0) {
+           container = container.parentElement;
+           // Eğer kullanıcının mesajına tırmandıysak veya ana root'a çıktıysak dur
+           // Bunu engellemek için class kontrolü yapabiliriz ama 3 seviye genelde güvenlidir.
+           tryLevels--;
         }
-        if (msgs.length === 0) return '';
-        const last = msgs[msgs.length - 1];
-        const clone = last.cloneNode(true);
+        
+        const clone = container.cloneNode(true);
         clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
         return clone.innerText.trim();
       });
@@ -453,20 +458,18 @@ app.post('/v1/messages', async (req, res) => {
     
     // ── GÜVENLİ METİN OKUMA: Streaming esnasındaki Markdown kesilmelerini önlemek için en son halini alıyoruz
     const finalDomData = await browserPage.evaluate(() => {
-        // Ana konteyneri alıyoruz ki mesajın tool kısmı kaybolmasın
-        const selectors = [
-          '[data-testid="assistant-message"]',
-          '[class*="AssistantMessage"]',
-          '.font-claude-response-body' // Fallback
-        ];
-        let msgs = [];
-        for (const sel of selectors) {
-          msgs = Array.from(document.querySelectorAll(sel));
-          if (msgs.length > 0) break;
+        const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+        if (bodies.length === 0) return { text: '', html: '' };
+        const lastBody = bodies[bodies.length - 1];
+        
+        let container = lastBody;
+        let tryLevels = 4;
+        while (container.parentElement && tryLevels > 0) {
+           container = container.parentElement;
+           tryLevels--;
         }
-        if (msgs.length === 0) return { text: '', html: '' };
-        const last = msgs[msgs.length - 1];
-        const clone = last.cloneNode(true);
+
+        const clone = container.cloneNode(true);
         clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
         return { 
           text: clone.innerText.trim(), 

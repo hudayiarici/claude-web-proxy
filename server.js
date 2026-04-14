@@ -735,16 +735,14 @@ app.post('/v1/messages', async (req, res) => {
     let reuseSession = false;
     let diffMessages = [];
 
-    if (activeSessionMessages && messages.length >= activeSessionMessages.length && activeSessionMessages.length > 0) {
-      // JSON.stringify yerine buildPrompt ile renderlenmiş metni karşılaştırıyoruz.
-      // Çünkü Claude Code geçmiş mesajlara 'cache_control' veya ufak gizli meta değişiklikleri ekleyebiliyor!
-      const prevStr = buildPrompt(activeSessionMessages, tools, systemPrompt, false);
-      const currStr = buildPrompt(messages.slice(0, activeSessionMessages.length), tools, systemPrompt, false);
-      if (prevStr === currStr) {
+    if (activeSessionMessages && messages.length > activeSessionMessages.length && activeSessionMessages.length > 0) {
+      // CLI her seferinde ufacık meta veriler değiştirdiği için string karşılaştırması (prevStr === currStr) çok hassas kalıyor.
+      // Bunun yerine: Eğer gelen mesaj silsilesi, bizim elimizdeki aktif oturumun üzerine eklenmişse (length artmışsa) reuse yapalım.
+      // Güvenlik için son 1 mesajın rolünü ve tipini kontrol edelim.
+      const lastActiveIdx = activeSessionMessages.length - 1;
+      if (messages[lastActiveIdx].role === activeSessionMessages[lastActiveIdx].role) {
         reuseSession = true;
         diffMessages = messages.slice(activeSessionMessages.length);
-      } else {
-        console.log('⚠️ Geçmiş mesajların metni uyuşmadı. Yeni sekme açılacak.');
       }
     }
 
@@ -870,12 +868,24 @@ app.post('/v1/messages', async (req, res) => {
 
     // ── KULLANIM LİMİTİ KONTROLÜ (RATE LIMIT) ─────────────────────────────
     const limitErrorDetails = await browserPage.evaluate(() => {
-      const divs = Array.from(document.querySelectorAll('div'));
-      for (const el of divs) {
-        const text = (el.innerText || '').toLowerCase();
-        // Sadece ana limit mesajını içeren bloku yakala (çok üst kapsayıcılardan kaçın)
-        if ((text.includes('out of messages until') || text.includes('message limit reached')) && text.length < 200) {
-           return el.innerText;
+      // Sadece belirli kelimeleri içeren görünür metinleri ara
+      const selectors = ['div', 'p', 'span', 'button', 'a', 'h2'];
+      for (const sel of selectors) {
+        const elements = Array.from(document.querySelectorAll(sel));
+        for (const el of elements) {
+          const text = (el.innerText || '').toLowerCase();
+          if (
+            (text.includes('out of messages until') || 
+             text.includes('message limit reached') || 
+             text.includes('try again after') ||
+             text.includes('explore our pro plan') ||
+             text.includes('upgrade to claude pro') ||
+             text.includes('hit your free message limit') ||
+             text.includes('keep chatting with claude')) && 
+            text.length < 350
+          ) {
+            return el.innerText || 'Claude Free Limit Reached (Modal Detected)';
+          }
         }
       }
       return null;

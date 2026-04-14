@@ -255,8 +255,6 @@ function parseToolCalls(text, rawHtml = '') {
     }
   }
 
-  }
-
   return results.filter(t => !isDummyTool(t));
 }
 

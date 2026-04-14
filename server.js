@@ -26,20 +26,46 @@ if (!fs.existsSync(SCRATCH_DIR)) {
 
 function extractAndSaveFiles(messages) {
   const filesToUpload = [];
+  
+  const processBlock = (c) => {
+    // 1. Resmî API Image/Document objeleri
+    if ((c.type === 'image' || c.type === 'document' || c.type === 'file') && c.source?.data && c.source?.type === 'base64') {
+      const extMatch = c.source.media_type ? c.source.media_type.match(/\/([a-zA-Z0-9]+)/) : null;
+      let extension = extMatch ? extMatch[1] : 'bin';
+      if (extension === 'jpeg') extension = 'jpg';
+      const filename = `upload_${Date.now()}_${Math.floor(Math.random() * 1000)}.${extension}`;
+      const filepath = path.join(SCRATCH_DIR, filename);
+      fs.writeFileSync(filepath, Buffer.from(c.source.data, 'base64'));
+      filesToUpload.push(filepath);
+    } 
+    // 2. Eğer text içindeyse (Claude Code bazen terminalden okuyup text'e gömebilir)
+    else if (c.type === 'text' && c.text) {
+      const base64Regex = /data:image\/([a-zA-Z0-9]+);base64,([A-Za-z0-9+/=]+)/g;
+      let match;
+      while ((match = base64Regex.exec(c.text)) !== null) {
+        let extension = match[1];
+        if (extension === 'jpeg') extension = 'jpg';
+        const base64Data = match[2];
+        const filename = `text_upload_${Date.now()}_${Math.floor(Math.random() * 1000)}.${extension}`;
+        const filepath = path.join(SCRATCH_DIR, filename);
+        fs.writeFileSync(filepath, Buffer.from(base64Data, 'base64'));
+        filesToUpload.push(filepath);
+      }
+    }
+  };
+
   try {
     for (const msg of messages) {
       if (Array.isArray(msg.content)) {
         for (const c of msg.content) {
-          if ((c.type === 'image' || c.type === 'document' || c.type === 'file') && c.source?.data && c.source?.type === 'base64') {
-            const extMatch = c.source.media_type ? c.source.media_type.match(/\/([a-zA-Z0-9]+)/) : null;
-            let extension = extMatch ? extMatch[1] : 'bin';
-            if (extension === 'jpeg') extension = 'jpg';
-            const filename = `upload_${Date.now()}_${Math.floor(Math.random() * 1000)}.${extension}`;
-            const filepath = path.join(SCRATCH_DIR, filename);
-            fs.writeFileSync(filepath, Buffer.from(c.source.data, 'base64'));
-            filesToUpload.push(filepath);
+          processBlock(c);
+          // 3. Tool Result ise içerisine de git (Eğer array döndüyse)
+          if (c.type === 'tool_result' && Array.isArray(c.content)) {
+             for (const subCtx of c.content) processBlock(subCtx);
           }
         }
+      } else if (typeof msg.content === 'string') {
+          processBlock({ type: 'text', text: msg.content });
       }
     }
   } catch (e) {
@@ -127,23 +153,34 @@ ${envInfo}${projectRules}
 KONUŞMA:
 ` : '';
 
+  // Devasa base64 text bloklarını temizleyen UI kısaltıcı yardımcı fonksiyon
+  const cleanBase64Texts = (str) => {
+     if (!str) return str;
+     return str.replace(/data:image\/[a-zA-Z0-9]+;base64,[A-Za-z0-9+/=]+/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
+  };
+
   const lines = [];
   for (const msg of messages) {
     const role = msg.role === 'user' ? 'Kullanıcı' : 'Sen';
     if (typeof msg.content === 'string') {
-      const cleaned = msg.content.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+      let cleaned = msg.content.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+      cleaned = cleanBase64Texts(cleaned);
       if (cleaned) lines.push(`${role}: ${cleaned}`);
     } else if (Array.isArray(msg.content)) {
       for (const c of msg.content) {
         if (c.type === 'text') {
-          const cleaned = (c.text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+          let cleaned = (c.text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+          cleaned = cleanBase64Texts(cleaned);
           if (cleaned) lines.push(`${role}: ${cleaned}`);
+        } else if (c.type === 'image' || c.type === 'document' || c.type === 'file') {
+          lines.push(`(Bir dosya ekine yer verildi)`);
         } else if (c.type === 'tool_use') {
           lines.push(`Sen araç çağırdın: ${c.name}(${JSON.stringify(c.input)})`);
         } else if (c.type === 'tool_result') {
-          const resultText = extractToolResultText(c.content);
+          let resultText = extractToolResultText(c.content);
+          resultText = cleanBase64Texts(resultText);
           const errTag = c.is_error ? ' [HATA]' : '';
-          lines.push(`Araç sonucu${errTag}: ${resultText || '(boş)'}`);
+          lines.push(`Araç sonucu${errTag}: \n${resultText || '(boş)'}`);
         }
       }
     }

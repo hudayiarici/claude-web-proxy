@@ -615,8 +615,7 @@ app.post('/v1/messages', async (req, res) => {
   // CLI'ın stdout'a sığmadığı için dosyaya yazdırdığı çıktıları parse etmek için
   resolvePersistedOutputs(messages);
 
-  // Gelen JSON içinden resim/dosya base64'lerini geçici dizine kaydet
-  const filesToUpload = extractAndSaveFiles(messages);
+  // Gelen JSON içinden resim/dosya base64'lerini geçici dizine kaydet (Bunu aşağıda diff kontrolünden sonra yapacağız)
   
   const tools = req.body.tools || [];
   const requestedModel = req.body.model || 'harici';
@@ -769,6 +768,15 @@ app.post('/v1/messages', async (req, res) => {
     // Gönderilecek yeni eylem yoksa boşluk atıp beklemesini önlüyoruz
     if (finalPromptText.length === 0 && reuseSession) {
       finalPromptText = " ";
+    }
+    
+    // Gelen JSON içinden yepyeni resim/dosya base64'lerini geçici dizine kaydet
+    // Geçmişteki zaten yüklenmiş (persisted) dosyaların her promptta tekrar yüklenmesini engelliyoruz!
+    let filesToUpload = [];
+    if (reuseSession && diffMessages && diffMessages.length > 0) {
+      filesToUpload = extractAndSaveFiles(diffMessages);
+    } else if (!reuseSession) {
+      filesToUpload = extractAndSaveFiles(messages);
     }
 
     if (tools.length > 0) {

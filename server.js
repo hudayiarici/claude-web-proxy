@@ -213,6 +213,18 @@ function parseToolCalls(text, rawHtml = '') {
     match = toolText.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
     if (match) return { name: "Read", input: { file_path: match[1] } };
 
+    // YENİ EKLENEN FALLBACKLER
+    match = toolText.match(/"name"\s*:\s*"Glob"\s*,\s*"input"\s*:\s*\{\s*"pattern"\s*:\s*"([^"]+)"\s*,\s*"path"\s*:\s*"([^"]+)"\s*}\s*}/);
+    if (match) return { name: "Glob", input: { pattern: match[1], path: match[2] } };
+
+    match = toolText.match(/"name"\s*:\s*"Grep"\s*,\s*"input"\s*:\s*\{\s*"pattern"\s*:\s*"([^"]+)"\s*,\s*"path"\s*:\s*"([^"]+)"\s*}\s*}/);
+    if (match) return { name: "Grep", input: { pattern: match[1], path: match[2] } };
+
+    match = toolText.match(/"name"\s*:\s*"Edit"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"old_string"\s*:\s*"([\s\S]*?)"\s*,\s*"new_string"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
+    if (match) {
+      return { name: "Edit", input: { file_path: match[1], old_string: fixCStringNewlines(unescapeFn(match[2])), new_string: fixCStringNewlines(unescapeFn(match[3])) } };
+    }
+
     return null;
   };
 
@@ -383,13 +395,17 @@ function parseToolCalls(text, rawHtml = '') {
             }
           }
         } catch (e) {
+          console.error('🚨 JSON.parse Hatası, Emergency aranıyor...', e.message);
           const recovered = extractEmergency(b);
           if (recovered && !isDummyTool(recovered)) {
             const sign = JSON.stringify(recovered);
             if (!seenJson.has(sign)) {
+              console.log('✅ Emergency ile araç kurtarıldı:', recovered.name);
               seenJson.add(sign);
               results.push(recovered);
             }
+          } else {
+            console.error('❌ Emergency parser aracı kurtaramadı. Blok:', b);
           }
         }
       });

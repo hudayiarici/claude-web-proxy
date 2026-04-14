@@ -545,6 +545,9 @@ app.post('/v1/messages', async (req, res) => {
       console.log(`🔧 ${tools.length} tool, last role: ${lastRole}, tool_result: ${hasToolResult}`);
     }
 
+    // Prompt göndermeden önce mevcut body sayısını say — reused session'da eski yanıtları atlamak için
+    const previousBodyCount = await browserPage.evaluate(() => document.querySelectorAll('.font-claude-response-body').length);
+
     const editorSelector = 'div[contenteditable="true"]';
     await browserPage.waitForSelector(editorSelector, { timeout: 15000 });
     await browserPage.click(editorSelector);
@@ -587,8 +590,9 @@ app.post('/v1/messages', async (req, res) => {
     let textBlockOpened = false;
 
     while (stableCount < maxStable) {
-      const currentText = await browserPage.evaluate(() => {
-        const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+      const currentText = await browserPage.evaluate((skipCount) => {
+        const allBodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+        const bodies = allBodies.slice(skipCount); // Sadece YENİ yanıtın body'leri
         if (bodies.length === 0) return '';
         const lastBody = bodies[bodies.length - 1];
 
@@ -597,7 +601,6 @@ app.post('/v1/messages', async (req, res) => {
         if (msgWrapper) {
           container = msgWrapper;
         } else {
-          // Fallback common ancestor for all bodies
           if (bodies.length > 1) {
             let p = lastBody.parentElement;
             while (p && !p.contains(bodies[0])) p = p.parentElement;
@@ -641,7 +644,7 @@ app.post('/v1/messages', async (req, res) => {
         const clone = container.cloneNode(true);
         clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
         return rawMarkdown ? rawMarkdown.trim() : clone.innerText.trim();
-      });
+      }, previousBodyCount);
 
       if (currentText.length > lastLength) {
         emptyCount = 0;
@@ -669,8 +672,9 @@ app.post('/v1/messages', async (req, res) => {
     }
 
     // ── GÜVENLİ METİN OKUMA: Streaming esnasındaki Markdown kesilmelerini önlemek için en son halini alıyoruz
-    const finalDomData = await browserPage.evaluate(() => {
-      const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+    const finalDomData = await browserPage.evaluate((skipCount) => {
+      const allBodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+      const bodies = allBodies.slice(skipCount); // Sadece YENİ yanıtın body'leri
       if (bodies.length === 0) return { text: '', html: '' };
       const lastBody = bodies[bodies.length - 1];
 
@@ -693,7 +697,6 @@ app.post('/v1/messages', async (req, res) => {
       }
 
       // React Fiber Ağacından orijinal Markdown metnini çalma (Tam veri bütünlüğü için)
-      // Çünkü innerText ile alırsak ReactMarkdown C kodundaki /n ve " kaçışlarını siliyor.
       let rawMarkdown = null;
       try {
         const getReactProps = (el) => {
@@ -701,28 +704,22 @@ app.post('/v1/messages', async (req, res) => {
           return key ? el[key] : null;
         };
 
-        // Tüm font-claude-response-body elementlerini dolaş ve içeriklerini birleştir
         if (bodies.length > 0) {
           const markdownParts = [];
           for (const body of bodies) {
             let fiber = getReactProps(body);
-            let textFound = false;
-            // Üst parentlara çıkıp 'children' veya 'content' içinde asıl raw metni arıyoruz
             for (let i = 0; i < 5; i++) {
               if (!fiber) break;
               if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') {
                 markdownParts.push(fiber.pendingProps.children);
-                textFound = true;
                 break;
               }
               if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') {
                 markdownParts.push(fiber.memoizedProps.children);
-                textFound = true;
                 break;
               }
               fiber = fiber.return;
             }
-            // Eğer bulamazsak fallback olarak innerText deneyeceğiz sonra
           }
           if (markdownParts.length > 0) {
             rawMarkdown = markdownParts.join('\n\n');
@@ -739,7 +736,7 @@ app.post('/v1/messages', async (req, res) => {
         text: finalRawText,
         html: clone.innerHTML
       };
-    });
+    }, previousBodyCount);
 
     // fullResponse: streaming sırasında React Fiber'dan alındı (tool_call tag'leri sağlam).
     // finalDomData: döngü bittikten sonra DOM'dan okundu (Fiber başarısız olursa innerText'e düşer, tag'ler kaybolur).

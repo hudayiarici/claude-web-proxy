@@ -3,7 +3,8 @@ const path = require('path');
 const fs = require('fs');
 
 async function launchBrowser() {
-  const userDataDir = path.join(__dirname, 'claude_user_data');
+  const profileName = process.env.CLAUDE_PROFILE || 'claude_user_data';
+  const userDataDir = path.join(__dirname, profileName);
   
   if (!fs.existsSync(userDataDir)) {
     fs.mkdirSync(userDataDir, { recursive: true });

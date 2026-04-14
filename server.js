@@ -845,6 +845,35 @@ app.post('/v1/messages', async (req, res) => {
       console.log('⚠️ Yanıt başlangıcı tespit edilemedi...');
     }
 
+    // ── KULLANIM LİMİTİ KONTROLÜ (RATE LIMIT) ─────────────────────────────
+    const limitErrorDetails = await browserPage.evaluate(() => {
+      const divs = Array.from(document.querySelectorAll('div'));
+      for (const el of divs) {
+        const text = (el.innerText || '').toLowerCase();
+        // Sadece ana limit mesajını içeren bloku yakala (çok üst kapsayıcılardan kaçın)
+        if ((text.includes('out of messages until') || text.includes('message limit reached')) && text.length < 200) {
+           return el.innerText;
+        }
+      }
+      return null;
+    });
+
+    if (limitErrorDetails) {
+      console.log(`🚨 KULLANIM LIMITI UYARISI YAKALANDI: ${limitErrorDetails.trim().split('\n')[0]}`);
+      const limitReply = `⚠️ **[SYSTEM PROXY ERROR]** Claude.ai mesaj limitiniz dolmuştur!\n\n**Orijinal Hata:**\n> ${limitErrorDetails.trim().replace(/\n/g, ' ')}\n\nLütfen limit sıfırlanana kadar bekleyin.`;
+      
+      cleanup();
+      if (stream) {
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: limitReply } })}\n\n`);
+        res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+        res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: FAKE_USAGE })}\n\n`);
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+        return res.end();
+      }
+      return res.json({ id: 'msg_' + Date.now(), type: 'message', content: [{ type: 'text', text: limitReply }], role: 'assistant', model: requestedModel, stop_reason: 'end_turn', usage: FAKE_USAGE });
+    }
+
     // ── Streaming döngüsü ────────────────────────────────────────────────
     let lastLength = 0;
     let fullResponse = '';

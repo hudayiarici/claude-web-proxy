@@ -654,6 +654,7 @@ app.post('/v1/messages', async (req, res) => {
         stableCount = 0;
         process.stdout.write(newPart);
       } else if (currentText.length > 0) {
+        fullResponse = currentText; // React düzeltmelerini de yakala (duplikasyon gibi)
         stableCount++;
       } else {
         emptyCount++;
@@ -738,10 +739,10 @@ app.post('/v1/messages', async (req, res) => {
       };
     }, previousBodyCount);
 
-    // fullResponse: streaming sırasında React Fiber'dan alındı (tool_call tag'leri sağlam).
-    // finalDomData: döngü bittikten sonra DOM'dan okundu (Fiber başarısız olursa innerText'e düşer, tag'ler kaybolur).
-    // Her zaman fullResponse'u kullan; boşsa finalDomData'ya dön.
-    const finalText = fullResponse || finalDomData.text;
+    // finalDomData: yanıt yerleştikten sonra DOM'dan okundu (— settled, temiz).
+    // fullResponse: streaming sırasında okundu (React geçici duplikasyon artifact'leri olabilir).
+    // Yerleşmiş DOM okumasını tercih et; boşsa streaming versiyonuna dön.
+    const finalText = finalDomData.text || fullResponse;
     const finalHtml = finalDomData.html;
 
     console.log(`\n✅ Yanıt Tamamlandı (${finalText.length} char)`);

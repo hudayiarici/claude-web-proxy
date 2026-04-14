@@ -497,7 +497,7 @@ app.post('/v1/messages', async (req, res) => {
     if (reuseSession) {
       const filteredDiff = diffMessages.filter(m => m.role !== 'assistant');
       console.log(`♻️ Mevcut oturum kullanılıyor. Eklenen yeni mesaj sayısı: ${filteredDiff.length}`);
-      finalPromptText = buildPrompt(filteredDiff, tools, false); // preamble yok
+      finalPromptText = buildPrompt(filteredDiff, tools, true); // preamble HER ZAMAN
 
       if (tools.length > 0 && finalPromptText.trim().length > 0) {
         finalPromptText += '\n\n<system-reminder>LÜTFEN DİKKAT: Üreteceğin <tool_call> JSON objesini MUTLAKA ```json ... ``` kod bloğu içine sar. İçindeki tırnaklar (") ve ters bölüler (\\n) aksi takdirde bozuluyor. Bunu yazarken bana "Tamam anladım" deme, sadece uygula.</system-reminder>';

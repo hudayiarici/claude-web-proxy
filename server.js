@@ -1,5 +1,8 @@
 const express = require('express');
 const cors = require('cors');
+const os = require('os');
+const fs = require('fs');
+const path = require('path');
 const { launchBrowser } = require('./scraper');
 
 const app = express();
@@ -15,6 +18,36 @@ let activeSessionMessages = null; // Aktif kalıcı oturumun geçmişini izler
 
 const FAKE_USAGE = { input_tokens: 100, output_tokens: 100 };
 
+// ─── GEÇİCİ DİZİN (Scratchpad) DOSYA YÜKLEME İÇİN ──────────────────────────
+const SCRATCH_DIR = path.join(__dirname, '.claude_scratch');
+if (!fs.existsSync(SCRATCH_DIR)) {
+  fs.mkdirSync(SCRATCH_DIR, { recursive: true });
+}
+
+function extractAndSaveFiles(messages) {
+  const filesToUpload = [];
+  try {
+    for (const msg of messages) {
+      if (Array.isArray(msg.content)) {
+        for (const c of msg.content) {
+          if ((c.type === 'image' || c.type === 'document' || c.type === 'file') && c.source?.data && c.source?.type === 'base64') {
+            const extMatch = c.source.media_type ? c.source.media_type.match(/\/([a-zA-Z0-9]+)/) : null;
+            let extension = extMatch ? extMatch[1] : 'bin';
+            if (extension === 'jpeg') extension = 'jpg';
+            const filename = `upload_${Date.now()}_${Math.floor(Math.random() * 1000)}.${extension}`;
+            const filepath = path.join(SCRATCH_DIR, filename);
+            fs.writeFileSync(filepath, Buffer.from(c.source.data, 'base64'));
+            filesToUpload.push(filepath);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.error('⚠️ Dosya çıkarma hatası:', e);
+  }
+  return filesToUpload;
+}
+
 // ─── FIX 7: Tool result içeriğini güvenli string'e çevir ───────────────────
 function extractToolResultText(content) {
   if (typeof content === 'string') return content;
@@ -23,14 +56,54 @@ function extractToolResultText(content) {
   return JSON.stringify(content);
 }
 
+// ─── Proje Kuralları (CLAUDE.md) ve Çevre Bilgisi ────────────────────────────
+function getProjectRules() {
+  try {
+    const claudeMdPath = 'CLAUDE.md';
+    if (fs.existsSync(claudeMdPath)) {
+      return `\n# Project Rules (CLAUDE.md)\n${fs.readFileSync(claudeMdPath, 'utf8')}\n`;
+    }
+  } catch (e) {}
+  return '';
+}
+
+function computeEnvInfo() {
+  const info = {
+    platform: os.platform(),
+    release: os.release(),
+    cwd: process.cwd(),
+    shell: process.env.SHELL || (os.platform() === 'win32' ? 'powershell' : 'bash'),
+  };
+  return `\n# Environment\n- Platform: ${info.platform}\n- OS Version: ${info.release}\n- CWD: ${info.cwd}\n- Shell: ${info.shell}\n`;
+}
+
 // ─── Konuşma geçmişini prompt'a çevir — talimat BAŞA gelir ─────────────────
 function buildPrompt(messages, tools, includePreamble = true) {
   const hasTool = tools && tools.length > 0 && includePreamble;
+
+  // Çevre ve Proje Kuralları
+  const envInfo = hasTool ? computeEnvInfo() : '';
+  const projectRules = hasTool ? getProjectRules() : '';
 
   // Talimat en başa — claude.ai conversation'dan önce görsün
   const preamble = hasTool ? `Sen Claude Code CLI aracının AI motorusun. Kullanıcı komutlarını Claude Code üzerinden gönderiyor; senin verdiğin <tool_call> blokları Claude Code tarafından kullanıcının bilgisayarında çalıştırılıyor.
 
 ZORUNLU KURAL: Dosya/klasör/komut/arama gerektiren her istekte SADECE <tool_call> formatını kullan. "Yapıyorum", "Oluşturuyorum" gibi metin YAZMA. Araç sonucu görmeden "tamamlandı" deme. <tool_call> yazdıktan sonra başka metin ekleme.
+
+# Doing tasks
+- Okumadığın kodda değişiklik önerme. Bir dosyayı değiştirmeden önce mutlaka Read ile oku.
+- Dosya şişmanlığından kaçın. Yeni dosya yaratmak yerine mevcut olanı düzenlemeyi tercih et.
+- Gereginden fazla iyileştirme yapma. Sadece istenileni yap. Değiştirmediğin koda docstring, yorum veya tip ekleme.
+- Bir yaklaşım başarısız olursa nedenini teşhis et (hatayı oku) ve farklı bir yol dene. Aynı şeyi körü körüne tekrar etme.
+- Karmaşık işlemlerde (3+ dosya değişikliği vb.) işlemleri küçük parçalara böl ve her adımda verifiye et.
+
+# Tool Usage
+- Bash aracını sadece sistem komutları için kullan. 
+- Dosya okumak için cat/head/tail yerine 'Read' aracını kullan.
+- Dosya aramak için find/ls yerine 'Glob' aracını kullan.
+- Dosya içeriğinde arama yapmak için grep/rg yerine 'Grep' aracını kullan.
+- Dosya düzenlemek için sed/awk yerine 'Edit' aracını kullan.
+- Dosya oluşturmak için echo/cat redirection yerine 'Write' aracını kullan.
 
 ARAÇLAR VE FORMAT:
 <tool_call>{"name":"Bash","input":{"command":"komut"}}</tool_call>
@@ -46,8 +119,10 @@ ARAÇLAR VE FORMAT:
 <tool_call>{"name":"Bash","input":{"command":"mkdir -p hudayi"}}</tool_call>
 <tool_call>{"name":"Write","input":{"file_path":"hudayi/arici.txt","content":"harici"}}</tool_call>
 
-Araç gerekmiyorsa (sohbet, açıklama) düz metin yaz.
+# Output Efficiency
+Gereksiz nezaket ifadelerini atla. Doğrudan sonuca git. Bir şeyi bir cümlede söyleyebiliyorsan üç cümle kurma. Reasoning kısmını kısa tut, asıl odağın tool kullanımı ve çözüm olsun.
 
+${envInfo}${projectRules}
 ---
 KONUŞMA:
 ` : '';
@@ -75,6 +150,23 @@ KONUŞMA:
   }
 
   return preamble + lines.join('\n');
+}
+
+// ─── Hafıza Yönetimi: Çok uzun geçmişi sıkıştır ───────────────────────────
+function compactSessionMessages(messages, limit = 40) {
+  if (messages.length <= limit) return messages;
+  console.log(`🧹 Hafıza Yönetimi: ${messages.length} mesaj içinden ${messages.length - 25} tanesi sıkıştırılıyor...`);
+  
+  // İlk mesajı (genellikle en önemli bağlam) ve son 24 mesajı tut
+  const keptFirst = messages[0];
+  const keptLast = messages.slice(-24);
+  const removedCount = messages.length - 25;
+
+  return [
+    keptFirst,
+    { role: 'user', content: `[Sistem Notu: Konuşmanın ortasındaki ${removedCount} mesaj token tasarrufu için otomatik olarak temizlendi.]` },
+    ...keptLast
+  ];
 }
 
 // ─── FIX 3: Mesajda system-reminder dışında gerçek içerik var mı? ───────────
@@ -391,7 +483,12 @@ app.post('/v1/messages', async (req, res) => {
     waitCount++;
   }
 
-  const { messages, stream } = req.body;
+  let { messages, stream } = req.body;
+  messages = compactSessionMessages(messages);
+  
+  // Gelen JSON içinden resim/dosya base64'lerini geçici dizine kaydet
+  const filesToUpload = extractAndSaveFiles(messages);
+  
   const tools = req.body.tools || [];
   const requestedModel = req.body.model || 'harici';
 
@@ -566,6 +663,29 @@ app.post('/v1/messages', async (req, res) => {
     await browserPage.keyboard.up('Control');
 
     await new Promise(r => setTimeout(r, 500));
+
+    // ── DOSYA/RESİM EKLENTİSİ YÜKLEME ────────────────────────────────────
+    if (filesToUpload && filesToUpload.length > 0) {
+      console.log(`📎 ${filesToUpload.length} adet dosya yükleniyor...`);
+      try {
+        const fileInput = await browserPage.$('input[type="file"]');
+        if (fileInput) {
+          await fileInput.setInputFiles(filesToUpload);
+          // Yükleme animasyonlarının bitmesini garantiye almak için bekle
+          await new Promise(r => setTimeout(r, 3000));
+        } else {
+          console.log('⚠️ input[type="file"] bulunamadı, dosya(lar) yüklenemedi.');
+        }
+      } catch (err) {
+        console.error('⚠️ Dosya yükleme sırasında hata:', err.message);
+      }
+      
+      // Temizlik (fire and forget)
+      filesToUpload.forEach(f => {
+        try { fs.unlinkSync(f); } catch (e) {}
+      });
+    }
+
     await browserPage.keyboard.press('Enter');
     console.log('⬆️  Gönderildi, yanıt bekleniyor...');
 

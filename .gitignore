@@ -3,3 +3,4 @@ claude_user_data*/
 *.log
 .env
 harici/
+.claude_scratch/

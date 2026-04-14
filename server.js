@@ -24,6 +24,35 @@ if (!fs.existsSync(SCRATCH_DIR)) {
   fs.mkdirSync(SCRATCH_DIR, { recursive: true });
 }
 
+function resolvePersistedOutputs(messages) {
+  const persistedRegex = /Full output saved to:\s*([^\s]+?\.txt)/g;
+  for (const msg of messages) {
+    if (Array.isArray(msg.content)) {
+      for (const c of msg.content) {
+        if (c.type === 'tool_result') {
+          let text = typeof c.content === 'string' ? c.content : (Array.isArray(c.content) ? c.content.map(x => x.text || '').join('') : '');
+          let match;
+          let changed = false;
+          while ((match = persistedRegex.exec(text)) !== null) {
+            const filepath = match[1];
+            try {
+              if (fs.existsSync(filepath)) {
+                // Sadece veriyi okuyup asıl text objesinin içine koyuyoruz, ki bir sonraki stepte base64 oradan extract edilebilsin
+                const fileData = fs.readFileSync(filepath, 'utf8');
+                text = text.replace(match[0], match[0] + '\n\n--- INJECTED FILE CONTENT ---\n' + fileData);
+                changed = true;
+              }
+            } catch (e) {
+               console.error("Persisted output okunamadı: ", filepath, e.message);
+            }
+          }
+          if (changed) c.content = text;
+        }
+      }
+    }
+  }
+}
+
 function extractAndSaveFiles(messages) {
   const filesToUpload = [];
   
@@ -183,6 +212,9 @@ KONUŞMA:
      let cleaned = str.replace(/data:image\/[a-zA-Z0-9]+;base64,[A-Za-z0-9+/=]+/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
      // 1000 karakterden uzun ham base64'leri de aynı şekilde kısalt
      cleaned = cleaned.replace(/[A-Za-z0-9+/=]{1000,}/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
+     // CLI tarafından basılan gereksiz "Session continued" loglarını ve dosya inject taglerini kısalt
+     cleaned = cleaned.replace(/This session is being continued from a previous conversation[\s\S]*?Continue the conversation from where it left off without asking.*?\. /g, '[Önceki konuşma özeti gizlendi - Yeni oturuma devam ediliyor]\n');
+     cleaned = cleaned.replace(/--- INJECTED FILE CONTENT ---[\s\S]*/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ (Persisted)]');
      return cleaned;
   };
 
@@ -192,12 +224,15 @@ KONUŞMA:
     if (typeof msg.content === 'string') {
       let cleaned = msg.content.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
       cleaned = cleanBase64Texts(cleaned);
+      // CLI compaction fallback string filter:
+      if (cleaned.includes('This session is being continued from a previous')) cleaned = '[Sohbet Geçmişi Sıkıştırıldı]';
       if (cleaned) lines.push(`${role}: ${cleaned}`);
     } else if (Array.isArray(msg.content)) {
       for (const c of msg.content) {
         if (c.type === 'text') {
           let cleaned = (c.text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
           cleaned = cleanBase64Texts(cleaned);
+          if (cleaned.includes('This session is being continued from a previous')) cleaned = '[Sohbet Geçmişi Sıkıştırıldı]';
           if (cleaned) lines.push(`${role}: ${cleaned}`);
         } else if (c.type === 'image' || c.type === 'document' || c.type === 'file') {
           lines.push(`(Bir dosya ekine yer verildi)`);
@@ -566,6 +601,9 @@ app.post('/v1/messages', async (req, res) => {
   let { messages, stream } = req.body;
   messages = compactSessionMessages(messages);
   
+  // CLI'ın stdout'a sığmadığı için dosyaya yazdırdığı çıktıları parse etmek için
+  resolvePersistedOutputs(messages);
+
   // Gelen JSON içinden resim/dosya base64'lerini geçici dizine kaydet
   const filesToUpload = extractAndSaveFiles(messages);
   

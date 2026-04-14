@@ -283,15 +283,25 @@ function sendTextSSE(res, requestedModel, fullText, streamed) {
   res.end();
 }
 
-function sendToolUseSSE(res, requestedModel, toolCalls) {
+function sendToolUseSSE(res, requestedModel, toolCalls, preambleText) {
   if (res.writableEnded) return;
-  // FIX 1: tool_use tipiyle content_block aç — text bloğu açmadan
+  
+  let blockIndex = 0;
+  if (preambleText && preambleText.length > 0) {
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: blockIndex, content_block: { type: 'text', text: '' } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: blockIndex, delta: { type: 'text_delta', text: preambleText } })}\n\n`);
+    res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: blockIndex })}\n\n`);
+    blockIndex++;
+  }
+
+  // FIX 1: tool_use tipiyle content_block aç — preamble gönderildikten sonra
   toolCalls.forEach((tc, i) => {
     const toolId = 'toolu_' + Date.now() + '_' + i;
-    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: toolId, name: tc.name, input: {} } })}\n\n`);
-    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(tc.input) } })}\n\n`);
-    res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: blockIndex, content_block: { type: 'tool_use', id: toolId, name: tc.name, input: {} } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: blockIndex, delta: { type: 'input_json_delta', partial_json: JSON.stringify(tc.input) } })}\n\n`);
+    res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: blockIndex })}\n\n`);
     console.log(`🔧 tool_use[${i}]: ${tc.name}(${JSON.stringify(tc.input).substring(0, 80)})`);
+    blockIndex++;
   });
   res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: FAKE_USAGE })}\n\n`);
   res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
@@ -682,15 +692,23 @@ app.post('/v1/messages', async (req, res) => {
 
     if (toolCalls.length > 0 && tools.length > 0) {
       cleanup();
+      const preambleText = finalText.replace(/(?:<|&lt;)tool_call(?:>|&gt;)[\s\S]*?(?:<|&lt;)\/tool_call(?:>|&gt;)/g, '').trim();
+
       if (stream && !res.writableEnded) {
-        sendToolUseSSE(res, requestedModel, toolCalls);
+        sendToolUseSSE(res, requestedModel, toolCalls, preambleText);
       } else if (!stream && !res.writableEnded) {
-        const content = toolCalls.map((tc, i) => ({
-          type: 'tool_use',
-          id: 'toolu_' + Date.now() + '_' + i,
-          name: tc.name,
-          input: tc.input
-        }));
+        const content = [];
+        if (preambleText) {
+           content.push({ type: 'text', text: preambleText });
+        }
+        toolCalls.forEach((tc, i) => {
+           content.push({
+             type: 'tool_use',
+             id: 'toolu_' + Date.now() + '_' + i,
+             name: tc.name,
+             input: tc.input
+           });
+        });
         res.json({ id: 'msg_' + Date.now(), type: 'message', role: 'assistant', model: requestedModel, content, stop_reason: 'tool_use', usage: FAKE_USAGE });
       }
     } else {

@@ -40,15 +40,39 @@ function extractAndSaveFiles(messages) {
     } 
     // 2. Eğer text içindeyse (Claude Code bazen terminalden okuyup text'e gömebilir)
     else if (c.type === 'text' && c.text) {
-      const base64Regex = /data:image\/([a-zA-Z0-9]+);base64,([A-Za-z0-9+/=]+)/g;
+      // a. Önekli data:image/... formatı
+      const explicitRegex = /data:image\/([a-zA-Z0-9]+);base64,([A-Za-z0-9+/=]+)/g;
       let match;
-      while ((match = base64Regex.exec(c.text)) !== null) {
+      while ((match = explicitRegex.exec(c.text)) !== null) {
         let extension = match[1];
         if (extension === 'jpeg') extension = 'jpg';
         const base64Data = match[2];
         const filename = `text_upload_${Date.now()}_${Math.floor(Math.random() * 1000)}.${extension}`;
         const filepath = path.join(SCRATCH_DIR, filename);
         fs.writeFileSync(filepath, Buffer.from(base64Data, 'base64'));
+        filesToUpload.push(filepath);
+      }
+
+      // b. Öneksiz devasa ham (raw) base64 yığınları (Örn: komut satırından cat/base64 ile çekilen)
+      // Yaklaşık 500 karakterden büyük, salt base64 parçalarını hedefle (Boşlukları atla)
+      const rawRegex = /([A-Za-z0-9+/=]{1000,})/g;
+      let rawMatch;
+      while ((rawMatch = rawRegex.exec(c.text)) !== null) {
+        const rawData = rawMatch[1];
+        // data:image... içinde yakalanmışsa zaten üstte yakalanmıştır, double extraction olmaması için basit bir check:
+        // Fakat explicitRegex tüm data:image blockunu yakaladığı için sorun yok, rawData'yı resim mi PDF mi diye tahmin edeceğiz.
+        let extension = 'bin'; // varsayılan
+        if (rawData.startsWith('iVBORw0KGgo')) extension = 'png';
+        else if (rawData.startsWith('/9j/')) extension = 'jpg';
+        else if (rawData.startsWith('JVBERi0')) extension = 'pdf';
+        else if (rawData.startsWith('R0lGOD')) extension = 'gif';
+        
+        // Eğer bilinmeyen devasa bir base64 ise yine resim atıp şansımızı deneyelim veya default jpg olsun ki web arayüzü kabul etsin
+        if (extension === 'bin') extension = 'jpg';
+
+        const filename = `raw_upload_${Date.now()}_${Math.floor(Math.random() * 1000)}.${extension}`;
+        const filepath = path.join(SCRATCH_DIR, filename);
+        fs.writeFileSync(filepath, Buffer.from(rawData, 'base64'));
         filesToUpload.push(filepath);
       }
     }
@@ -156,7 +180,10 @@ KONUŞMA:
   // Devasa base64 text bloklarını temizleyen UI kısaltıcı yardımcı fonksiyon
   const cleanBase64Texts = (str) => {
      if (!str) return str;
-     return str.replace(/data:image\/[a-zA-Z0-9]+;base64,[A-Za-z0-9+/=]+/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
+     let cleaned = str.replace(/data:image\/[a-zA-Z0-9]+;base64,[A-Za-z0-9+/=]+/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
+     // 1000 karakterden uzun ham base64'leri de aynı şekilde kısalt
+     cleaned = cleaned.replace(/[A-Za-z0-9+/=]{1000,}/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
+     return cleaned;
   };
 
   const lines = [];

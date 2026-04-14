@@ -547,6 +547,7 @@ app.post('/v1/messages', async (req, res) => {
 
     // Prompt göndermeden önce mevcut body sayısını say — reused session'da eski yanıtları atlamak için
     const previousBodyCount = await browserPage.evaluate(() => document.querySelectorAll('.font-claude-response-body').length);
+    console.log(`🔍 previousBodyCount: ${previousBodyCount}`);
 
     const editorSelector = 'div[contenteditable="true"]';
     await browserPage.waitForSelector(editorSelector, { timeout: 15000 });
@@ -592,7 +593,9 @@ app.post('/v1/messages', async (req, res) => {
     while (stableCount < maxStable) {
       const currentText = await browserPage.evaluate((skipCount) => {
         const allBodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
-        const bodies = allBodies.slice(skipCount); // Sadece YENİ yanıtın body'leri
+        let bodies = allBodies.slice(skipCount);
+        // Fallback: slice boşsa son body'yi kullan (count hatası veya body güncellenmesi durumunda)
+        if (bodies.length === 0 && allBodies.length > 0) bodies = [allBodies[allBodies.length - 1]];
         if (bodies.length === 0) return '';
         const lastBody = bodies[bodies.length - 1];
 
@@ -688,7 +691,9 @@ app.post('/v1/messages', async (req, res) => {
     // ── GÜVENLİ METİN OKUMA: Streaming esnasındaki Markdown kesilmelerini önlemek için en son halini alıyoruz
     const finalDomData = await browserPage.evaluate((skipCount) => {
       const allBodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
-      const bodies = allBodies.slice(skipCount); // Sadece YENİ yanıtın body'leri
+      let bodies = allBodies.slice(skipCount); // Sadece YENİ yanıtın body'leri
+      // Fallback: slice boşsa son body'yi kullan
+      if (bodies.length === 0 && allBodies.length > 0) bodies = [allBodies[allBodies.length - 1]];
       if (bodies.length === 0) return { text: '', html: '' };
       const lastBody = bodies[bodies.length - 1];
 

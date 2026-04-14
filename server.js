@@ -637,7 +637,20 @@ app.post('/v1/messages', async (req, res) => {
                 fiber = fiber.return;
               }
             }
-            if (markdownParts.length > 0) rawMarkdown = markdownParts.join('\n\n');
+            if (markdownParts.length > 0) {
+              // Dedup: overlap eden body'leri atla (biri diğerinin alt kümesiyse)
+              const deduped = [];
+              for (const part of markdownParts) {
+                const t = part.trim();
+                if (t && !deduped.some(prev => prev.includes(t))) {
+                  // Yeni part daha uzunsa ve eski part'ı içeriyorsa, eskiyi çıkar
+                  const absorbed = deduped.filter(prev => t.includes(prev));
+                  for (const a of absorbed) deduped.splice(deduped.indexOf(a), 1);
+                  deduped.push(t);
+                }
+              }
+              rawMarkdown = deduped.join('\n\n');
+            }
           }
         } catch (e) { }
 
@@ -723,7 +736,17 @@ app.post('/v1/messages', async (req, res) => {
             }
           }
           if (markdownParts.length > 0) {
-            rawMarkdown = markdownParts.join('\n\n');
+            // Dedup: overlap eden body'leri atla (biri diğerinin alt kümesiyse)
+            const deduped = [];
+            for (const part of markdownParts) {
+              const t = part.trim();
+              if (t && !deduped.some(prev => prev.includes(t))) {
+                const absorbed = deduped.filter(prev => t.includes(prev));
+                for (const a of absorbed) deduped.splice(deduped.indexOf(a), 1);
+                deduped.push(t);
+              }
+            }
+            rawMarkdown = deduped.join('\n\n');
           }
         }
       } catch (e) { }

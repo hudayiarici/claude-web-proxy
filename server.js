@@ -586,11 +586,12 @@ app.post('/v1/messages', async (req, res) => {
     let fullResponse = '';
     let stableCount = 0;
     let emptyCount = 0;    // Yanıt hiç gelmezse çıkış güvencesi
-    const maxStable = 8;
+    const maxStable = 12;
     const maxEmpty = 37;   // 37 × 400ms ≈ 15 saniye yanıtsızlıkta çık
     let textBlockOpened = false;
+    let isGenerating = true;
 
-    while (stableCount < maxStable) {
+    while (stableCount < maxStable || isGenerating) {
       const currentText = await browserPage.evaluate((skipCount) => {
         const allBodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
         let bodies = allBodies.slice(skipCount);
@@ -680,10 +681,11 @@ app.post('/v1/messages', async (req, res) => {
         }
       }
 
-      const isGenerating = await browserPage.evaluate(() =>
+      isGenerating = await browserPage.evaluate(() =>
         !!document.querySelector('button[aria-label*="Stop"], button[aria-label*="Durdur"], button[aria-label*="Interrupt"]')
       );
-      if (!isGenerating && currentText.length > 0) stableCount += 2;
+      // isGenerating true ise stableCount'u sıfırla — çünkü hâlâ yazıyor demektir
+      if (isGenerating) stableCount = 0;
 
       await new Promise(r => setTimeout(r, 400));
     }

@@ -135,15 +135,38 @@ function extractToolResultText(content) {
   return JSON.stringify(content);
 }
 
-// ─── Proje Kuralları (CLAUDE.md) ve Çevre Bilgisi ────────────────────────────
+// ─── Proje Kuralları (CLAUDE.md) ve Hafıza Yönetimi ────────────────────────────
 function getProjectRules() {
   try {
     const claudeMdPath = 'CLAUDE.md';
     if (fs.existsSync(claudeMdPath)) {
-      return `\n# Project Rules (CLAUDE.md)\n${fs.readFileSync(claudeMdPath, 'utf8')}\n`;
+      const content = fs.readFileSync(claudeMdPath, 'utf8');
+      return `\n# Project Rules & Memory (CLAUDE.md)\n${content}\n`;
     }
   } catch (e) {}
   return '';
+}
+
+function saveMemoryToClaudeMd(messages) {
+  try {
+    const claudeMdPath = 'CLAUDE.md';
+    // Son 10 mesajın özetini veya direkt metin halini alalım (Hafıza için yeterli olur)
+    const recentMessages = messages.slice(-10);
+    const summary = recentMessages.map(m => {
+      const role = m.role === 'user' ? 'Kullanıcı' : 'Sen';
+      let text = '';
+      if (typeof m.content === 'string') text = m.content;
+      else if (Array.isArray(m.content)) text = m.content.map(c => c.text || '').join(' ');
+      return `- ${role}: ${text.substring(0, 500)}${text.length > 500 ? '...' : ''}`;
+    }).join('\n');
+
+    const fullContent = `## Claude Güncel Hafıza (${new Date().toLocaleString('tr-TR')})\n- **Durum:** Limit dolduğu için otomatik yedeklendi.\n- **Son Konuşma Özeti:**\n${summary}\n\n## Claude Added Memories\n`;
+    
+    fs.writeFileSync(claudeMdPath, fullContent, 'utf8');
+    console.log(`💾 Hafıza CLAUDE.md dosyasına otomatik yedeklendi.`);
+  } catch (e) {
+    console.error('❌ Hafıza yedekleme hatası:', e.message);
+  }
 }
 
 function computeEnvInfo(sysPrompt = '') {
@@ -860,9 +883,14 @@ app.post('/v1/messages', async (req, res) => {
 
     if (limitErrorDetails) {
       console.log(`🚨 KULLANIM LIMITI UYARISI YAKALANDI: ${limitErrorDetails.trim().split('\n')[0]}`);
-      const limitReply = `⚠️ **[SYSTEM PROXY ERROR]** Claude.ai mesaj limitiniz dolmuştur!\n\n**Orijinal Hata:**\n> ${limitErrorDetails.trim().replace(/\n/g, ' ')}\n\nLütfen limit sıfırlanana kadar bekleyin.`;
-      
+
+      // 💾 HAFIZAYI CLAUDE.MD'YE KAYDET (Yeni profil için)
+      saveMemoryToClaudeMd(messages);
+
+      const limitReply = `⚠️ **[SYSTEM PROXY ERROR]** Claude.ai mesaj limitiniz dolmuştur!\n\n**Orijinal Hata:**\n> ${limitErrorDetails.trim().replace(/\n/g, ' ')}\n\nHafıza yedeklendi. Lütfen bir sonraki profile (start-web-proxy2.sh vb.) geçin.`;
+
       cleanup();
+
       if (stream) {
         res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
         res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: limitReply } })}\n\n`);

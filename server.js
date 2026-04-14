@@ -96,30 +96,31 @@ function hasRealContent(messages) {
 // ─── FIX 4: Birden fazla <tool_call> parse et ve Esnek JSON Fallback ───────
 function parseToolCalls(text, rawHtml = '') {
   const results = [];
-  
+  let cleanText = text;
+
   const unescapeFn = (str) => {
     if (!str) return str;
     return str
-        .replace(/\\n/g, '\n')
-        .replace(/\\r/g, '\r')
-        .replace(/\\t/g, '\t')
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, '\\');
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\r')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
   };
 
   const extractEmergency = (toolText) => {
-    let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
+    let match = toolText.match(/"name"\s*:\s*"Write"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"([\s\S]*)"\s*}\s*}/);
     if (match) {
-        let text = unescapeFn(match[2]);
-        return { name: "Write", input: { file_path: match[1], content: fixCStringNewlines(text) } };
+      let text = unescapeFn(match[2]);
+      return { name: "Write", input: { file_path: match[1], content: fixCStringNewlines(text) } };
     }
-    
+
     match = toolText.match(/"name"\s*:\s*"Bash"\s*,\s*"input"\s*:\s*\{\s*"command"\s*:\s*"([\s\S]*?)"\s*}\s*}/);
     if (match) return { name: "Bash", input: { command: unescapeFn(match[1]) } };
-    
+
     match = toolText.match(/"name"\s*:\s*"Read"\s*,\s*"input"\s*:\s*\{\s*"file_path"\s*:\s*"([^"]+)"\s*}\s*}/);
     if (match) return { name: "Read", input: { file_path: match[1] } };
-    
+
     return null;
   };
 
@@ -134,7 +135,7 @@ function parseToolCalls(text, rawHtml = '') {
       if (char === '\\') { result += '\\'; escape = true; continue; }
       if (char === '"') { inString = !inString; result += '"'; continue; }
       if (inString && char === '\n') {
-        result += '\\n'; // Hatalı C string'ini onar
+        result += '\\n';
       } else {
         result += char;
       }
@@ -148,122 +149,179 @@ function parseToolCalls(text, rawHtml = '') {
     const fp = t.input.file_path ? t.input.file_path.trim() : "";
     const p = t.input.path ? t.input.path.trim() : "";
     const pat = t.input.pattern ? t.input.pattern.trim() : "";
-    const cont = t.input.content ? t.input.content.trim() : "";
     const q = t.input.query ? t.input.query.trim() : "";
     const url = t.input.url ? t.input.url.trim() : "";
 
-    if (t.name === "Bash" && (cmd === "komut" || cmd === "mkdir -p hudayi")) return true;
-    if (t.name === "Read" && fp.includes("/yol/dosya")) return true;
-    if (t.name === "Write" && (fp.includes("/yol/dosya") || fp.includes("hudayi/arici.txt") || cont === "harici")) return true;
-    if (t.name === "Edit" && fp.includes("/yol")) return true;
-    if (t.name === "Glob" && (pat === "*.js" || p.includes("/yol"))) return true;
-    if (t.name === "Grep" && (pat === "ara" || p.includes("/yol"))) return true;
+    if (t.name === "Bash" && cmd === "komut") return true;
+    if (t.name === "Read" && fp === "/yol/dosya") return true;
+    if (t.name === "Write" && fp === "/yol/dosya") return true;
+    if (t.name === "Edit" && fp === "/yol") return true;
+    if (t.name === "Glob" && p === "/yol") return true;
+    if (t.name === "Grep" && p === "/yol") return true;
     if (t.name === "WebSearch" && q === "terim") return true;
-    if (t.name === "WebFetch" && url.includes("https://...")) return true;
+    if (t.name === "WebFetch" && url === "https://...") return true;
     return false;
   };
 
-  // 1. Önce kurala uygun <tool_call> taglerini HTML içinden ayıklayalım (tarayıcı innerText'te silebilir!)
-  const regex = /(?:<|&lt;)tool_call(?:>|&gt;)([\s\S]*?)(?:<|&lt;)\/tool_call(?:>|&gt;)/g;
-  let match;
-  // Hem rawHtml hem text üstünde arayalım
-  const targets = [rawHtml, text];
-  const seenJson = new Set(); // Mükerrer araç çağrılarını engellemek için
+  const seenJson = new Set();
+  const extractJsonBlocks = (rawText) => {
+    const blocks = [];
+    let searchIdx = 0;
+    while (true) {
+      const regex = /\{\s*"name"\s*:/g;
+      regex.lastIndex = searchIdx;
+      const match = regex.exec(rawText);
+      if (!match) break;
 
-  for (const target of targets) {
-    while ((match = regex.exec(target)) !== null) {
-      let jsonStr = match[1].trim();
-      jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-
-      try {
-        const data = JSON.parse(jsonStr);
-        if (data.name && data.input !== undefined) {
-           const sign = JSON.stringify(data);
-           if (!seenJson.has(sign)) {
-              seenJson.add(sign);
-              if (data.input.content) data.input.content = fixCStringNewlines(data.input.content);
-              results.push(data);
-           }
+      const startIdx = match.index;
+      let depth = 0;
+      let endIdx = -1;
+      for (let i = startIdx; i < rawText.length; i++) {
+        const char = rawText[i];
+        if (char === '{') depth++;
+        else if (char === '}') {
+          depth--;
+          if (depth === 0) {
+            endIdx = i;
+            break;
+          }
         }
-      } catch (e) {
-        console.log("❌ HTML Regex JSON Parse Hatası:", e.message, "-> Kurtarmaya çalışılıyor...");
-        const recovered = extractEmergency(jsonStr);
-        if (recovered) {
-           const sign = JSON.stringify(recovered);
-           if (!seenJson.has(sign)) {
-              seenJson.add(sign);
-              console.log("✅ Regex ile kurtarıldı:", recovered.name);
-              results.push(recovered);
-           }
-        } else {
-           require('fs').writeFileSync('debug-json-fail.txt', "HTML REGEX FAIL:\n" + e.message + "\n\nHTML STR = " + jsonStr);
+      }
+
+      if (endIdx !== -1) {
+        blocks.push(rawText.substring(startIdx, endIdx + 1));
+        searchIdx = endIdx + 1;
+      } else {
+        searchIdx = startIdx + 1;
+      }
+    }
+    return blocks;
+  };
+
+  const makeSafeJson = (block) => {
+    let inString = false;
+    let escape = false;
+    let safe = '';
+    for (let i = 0; i < block.length; i++) {
+      const char = block[i];
+      if (escape) {
+        safe += char;
+        escape = false;
+      } else if (char === '\\') {
+        safe += char;
+        escape = true;
+      } else if (char === '"') {
+        inString = !inString;
+        safe += char;
+      } else if (inString && char === '\n') {
+        safe += '\\n';
+      } else if (char === '\r') {
+        // skip \r completely
+      } else if (inString && char === '\t') {
+        safe += '\\t';
+      } else {
+        safe += char;
+      }
+    }
+    return safe;
+  };
+
+  const processExtractedBlock = (block, fullMatch) => {
+    let found = false;
+    try {
+      const safeJsonStr = makeSafeJson(block);
+      const data = JSON.parse(safeJsonStr);
+      if (data && data.name && data.input !== undefined && !isDummyTool(data)) {
+        if (data.input.content) data.input.content = fixCStringNewlines(data.input.content);
+        const sign = JSON.stringify(data);
+        if (!seenJson.has(sign)) {
+          seenJson.add(sign);
+          results.push(data);
+          found = true;
+        }
+      }
+    } catch (e) {
+      const recovered = extractEmergency(block);
+      if (recovered && !isDummyTool(recovered)) {
+        const sign = JSON.stringify(recovered);
+        if (!seenJson.has(sign)) {
+          seenJson.add(sign);
+          results.push(recovered);
+          found = true;
         }
       }
     }
-    const filtered = results.filter(t => !isDummyTool(t));
-    if (filtered.length > 0) return filtered;
-  }
+    if (found && fullMatch) {
+      // cleanText'ten bu bloğu tamamen silelim
+      let idx = cleanText.indexOf(fullMatch);
+      if (idx !== -1) {
+        cleanText = cleanText.substring(0, idx) + cleanText.substring(idx + fullMatch.length);
+      }
+    }
+  };
 
-  // 2. Fallback: Sadece saf JSON varsa onu bulalım. Açık metinde (text) aramak daha güvenlidir.
-  let depth = 0;
-  let start = -1;
-  let inString = false;
-  let escape = false;
+  // 1. Önce tag'li olanları temizle ve ayıkla
+  const tagRegex = /(?:<|&lt;)tool_call(?:>|&gt;)([\s\S]*?)(?:<|&lt;)\/tool_call(?:>|&gt;)/g;
+  let tMatch;
+  while ((tMatch = tagRegex.exec(text)) !== null) {
+    let innerText = tMatch[1].trim();
+    innerText = innerText.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (escape) { escape = false; continue; }
-    if (char === '\\') { escape = true; continue; }
-    if (char === '"') { inString = !inString; continue; }
-
-    if (!inString) {
-      if (char === '{') {
-        if (depth === 0) start = i;
-        depth++;
-      } else if (char === '}') {
-        depth--;
-        if (depth === 0 && start !== -1) {
-          try {
-            const jsonStr = text.substring(start, i + 1);
-            // Literal newline bug fix
-            const safeJsonStr = jsonStr.replace(/\n/g, '\\n').replace(/\r/g, '').replace(/\t/g, '\\t');
-            const data = JSON.parse(safeJsonStr);
-            // Bulunan JSON bir tool objesi formatındaysa kabul et
-            if (data && data.name && data.input !== undefined) {
-              if (data.input.content) {
-                let inString = false, escape = false, result = '';
-                for (let j = 0; j < data.input.content.length; j++) {
-                  const char = data.input.content[j];
-                  if (escape) { result += char; escape = false; continue; }
-                  if (char === '\\') { result += '\\'; escape = true; continue; }
-                  if (char === '"') { inString = !inString; result += '"'; continue; }
-                  if (inString && char === '\n') result += '\\n';
-                  else result += char;
-                }
-                data.input.content = result;
-              }
+    const blocks = extractJsonBlocks(innerText);
+    if (blocks.length === 0) {
+      const recovered = extractEmergency(innerText);
+      if (recovered && !isDummyTool(recovered)) {
+        const sign = JSON.stringify(recovered);
+        if (!seenJson.has(sign)) {
+          seenJson.add(sign);
+          results.push(recovered);
+        }
+      }
+    } else {
+      blocks.forEach(b => {
+        try {
+          const safeJsonStr = makeSafeJson(b);
+          const data = JSON.parse(safeJsonStr);
+          if (data && data.name && data.input !== undefined && !isDummyTool(data)) {
+            if (data.input.content) data.input.content = fixCStringNewlines(data.input.content);
+            const sign = JSON.stringify(data);
+            if (!seenJson.has(sign)) {
+              seenJson.add(sign);
               results.push(data);
-            }
-          } catch(e) {
-            console.log("❌ Fallback JSON Parse Hatası:", e.message, "-> Kurtarmaya çalışılıyor...");
-            const jsonStr = text.substring(start, i + 1);
-            const recovered = extractEmergency(jsonStr);
-            if (recovered) {
-               console.log("✅ Fallback Regex ile kurtarıldı:", recovered.name);
-               results.push(recovered);
-            } else {
-               require('fs').appendFileSync('debug-json-fail.txt', "\nFALLBACK FAIL:\n" + e.message + "\n\nTEXT =\n" + jsonStr);
             }
           }
-          start = -1;
-        } else if (depth < 0) {
-          depth = 0; // Hatalı kapanmış süslüler için sıfırla
+        } catch (e) {
+          const recovered = extractEmergency(b);
+          if (recovered && !isDummyTool(recovered)) {
+            const sign = JSON.stringify(recovered);
+            if (!seenJson.has(sign)) {
+              seenJson.add(sign);
+              results.push(recovered);
+            }
+          }
         }
-      }
+      });
+    }
+    // Tag'in kendisini her zaman sil
+    let idx = cleanText.indexOf(tMatch[0]);
+    if (idx !== -1) {
+      cleanText = cleanText.substring(0, idx) + cleanText.substring(idx + tMatch[0].length);
     }
   }
 
-  return results.filter(t => !isDummyTool(t));
+  // 2. Kalan metin içinde tag'siz JSON bloklarını ara (Fallback)
+  const remainingBlocks = extractJsonBlocks(cleanText);
+  remainingBlocks.forEach(b => processExtractedBlock(b, b));
+
+  // Temizlenmiş metin içinden UI çöpü olan 'json' vs atalım
+  cleanText = cleanText
+    .replace(/(^|\n)json\s*\n/g, '\n')
+    .replace(/(^|\n)bash\s*\n/g, '\n')
+    .replace(/(^|\n)c\s*\n/g, '\n')
+    .replace(/```json\s*[\s\S]*?```/g, '') // Kod bloklarını da temizle eğer içinden tool çıktıysa
+    .trim();
+
+  return { toolCalls: results, cleanText };
 }
 
 // ─── FIX 1: Tip belli olunca content_block gönder (önceden değil) ──────────
@@ -285,7 +343,7 @@ function sendTextSSE(res, requestedModel, fullText, streamed) {
 
 function sendToolUseSSE(res, requestedModel, toolCalls, preambleText) {
   if (res.writableEnded) return;
-  
+
   let blockIndex = 0;
   if (preambleText && preambleText.length > 0) {
     res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: blockIndex, content_block: { type: 'text', text: '' } })}\n\n`);
@@ -421,7 +479,7 @@ app.post('/v1/messages', async (req, res) => {
     // ── Stateful (Kalıcı) Oturum Kontrolü ve Diff Çıkarma ──
     let reuseSession = false;
     let diffMessages = [];
-    
+
     if (activeSessionMessages && messages.length >= activeSessionMessages.length && activeSessionMessages.length > 0) {
       // JSON.stringify yerine buildPrompt ile renderlenmiş metni karşılaştırıyoruz.
       // Çünkü Claude Code geçmiş mesajlara 'cache_control' veya ufak gizli meta değişiklikleri ekleyebiliyor!
@@ -440,7 +498,7 @@ app.post('/v1/messages', async (req, res) => {
       const filteredDiff = diffMessages.filter(m => m.role !== 'assistant');
       console.log(`♻️ Mevcut oturum kullanılıyor. Eklenen yeni mesaj sayısı: ${filteredDiff.length}`);
       finalPromptText = buildPrompt(filteredDiff, tools, false); // preamble yok
-      
+
       if (tools.length > 0 && finalPromptText.trim().length > 0) {
         finalPromptText += '\n\n<system-reminder>LÜTFEN DİKKAT: Üreteceğin <tool_call> JSON objesini MUTLAKA ```json ... ``` kod bloğu içine sar. İçindeki tırnaklar (") ve ters bölüler (\\n) aksi takdirde bozuluyor. Bunu yazarken bana "Tamam anladım" deme, sadece uygula.</system-reminder>';
       }
@@ -452,7 +510,7 @@ app.post('/v1/messages', async (req, res) => {
 
     // ── Gelişmiş Navigasyon ve Fallback ──────────────────────────────────
     let navigated = false;
-    
+
     // Input kutusu hala sayfada var mı kontrolü (Session patlamışsa /new'e düşürtürüz)
     const hasInput = reuseSession ? await browserPage.evaluate(() => !!document.querySelector('div[contenteditable="true"]')) : false;
 
@@ -470,7 +528,7 @@ app.post('/v1/messages', async (req, res) => {
         }
       }
     }
-    
+
     if (!navigated) throw new Error('Claude sayfası (yeni veya mevcut) açılamadı');
 
     await new Promise(r => setTimeout(r, 2000));
@@ -533,52 +591,52 @@ app.post('/v1/messages', async (req, res) => {
         const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
         if (bodies.length === 0) return '';
         const lastBody = bodies[bodies.length - 1];
-        
+
         let container = lastBody;
         const msgWrapper = lastBody.closest('[data-testid="assistant-message"], [data-testid="message-wrapper"], .font-claude-message');
         if (msgWrapper) {
-           container = msgWrapper;
+          container = msgWrapper;
         } else {
-           // Fallback common ancestor for all bodies
-           if (bodies.length > 1) {
-              let p = lastBody.parentElement;
-              while (p && !p.contains(bodies[0])) p = p.parentElement;
-              if (p) container = p;
-           } else {
-              let tryLevels = 4;
-              while (container.parentElement && tryLevels > 0) {
-                 container = container.parentElement;
-                 tryLevels--;
-              }
-           }
+          // Fallback common ancestor for all bodies
+          if (bodies.length > 1) {
+            let p = lastBody.parentElement;
+            while (p && !p.contains(bodies[0])) p = p.parentElement;
+            if (p) container = p;
+          } else {
+            let tryLevels = 4;
+            while (container.parentElement && tryLevels > 0) {
+              container = container.parentElement;
+              tryLevels--;
+            }
+          }
         }
-        
+
         let rawMarkdown = null;
         try {
-           const getReactProps = (el) => {
-              const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
-              return key ? el[key] : null;
-           };
-           if (bodies.length > 0) {
-              const markdownParts = [];
-              for (const body of bodies) {
-                 let fiber = getReactProps(body);
-                 for (let i = 0; i < 5; i++) {
-                    if (!fiber) break;
-                    if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') {
-                       markdownParts.push(fiber.pendingProps.children);
-                       break;
-                    }
-                    if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') {
-                       markdownParts.push(fiber.memoizedProps.children);
-                       break;
-                    }
-                    fiber = fiber.return;
-                 }
+          const getReactProps = (el) => {
+            const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+            return key ? el[key] : null;
+          };
+          if (bodies.length > 0) {
+            const markdownParts = [];
+            for (const body of bodies) {
+              let fiber = getReactProps(body);
+              for (let i = 0; i < 5; i++) {
+                if (!fiber) break;
+                if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') {
+                  markdownParts.push(fiber.pendingProps.children);
+                  break;
+                }
+                if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') {
+                  markdownParts.push(fiber.memoizedProps.children);
+                  break;
+                }
+                fiber = fiber.return;
               }
-              if (markdownParts.length > 0) rawMarkdown = markdownParts.join('\n\n');
-           }
-        } catch(e) {}
+            }
+            if (markdownParts.length > 0) rawMarkdown = markdownParts.join('\n\n');
+          }
+        } catch (e) { }
 
         const clone = container.cloneNode(true);
         clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
@@ -589,6 +647,7 @@ app.post('/v1/messages', async (req, res) => {
         emptyCount = 0;
         const newPart = currentText.substring(lastLength);
         lastLength = currentText.length;
+        fullResponse = currentText; // ← Fiber'dan gelen doğru metni sakla
         stableCount = 0;
         process.stdout.write(newPart);
       } else if (currentText.length > 0) {
@@ -608,106 +667,109 @@ app.post('/v1/messages', async (req, res) => {
 
       await new Promise(r => setTimeout(r, 400));
     }
-    
+
     // ── GÜVENLİ METİN OKUMA: Streaming esnasındaki Markdown kesilmelerini önlemek için en son halini alıyoruz
     const finalDomData = await browserPage.evaluate(() => {
-        const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
-        if (bodies.length === 0) return { text: '', html: '' };
-        const lastBody = bodies[bodies.length - 1];
-        
-        let container = lastBody;
-        const msgWrapper = lastBody.closest('[data-testid="assistant-message"], [data-testid="message-wrapper"], .font-claude-message');
-        if (msgWrapper) {
-           container = msgWrapper;
+      const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+      if (bodies.length === 0) return { text: '', html: '' };
+      const lastBody = bodies[bodies.length - 1];
+
+      let container = lastBody;
+      const msgWrapper = lastBody.closest('[data-testid="assistant-message"], [data-testid="message-wrapper"], .font-claude-message');
+      if (msgWrapper) {
+        container = msgWrapper;
+      } else {
+        if (bodies.length > 1) {
+          let p = lastBody.parentElement;
+          while (p && !p.contains(bodies[0])) p = p.parentElement;
+          if (p) container = p;
         } else {
-           if (bodies.length > 1) {
-              let p = lastBody.parentElement;
-              while (p && !p.contains(bodies[0])) p = p.parentElement;
-              if (p) container = p;
-           } else {
-              let tryLevels = 4;
-              while (container.parentElement && tryLevels > 0) {
-                 container = container.parentElement;
-                 tryLevels--;
-              }
-           }
+          let tryLevels = 4;
+          while (container.parentElement && tryLevels > 0) {
+            container = container.parentElement;
+            tryLevels--;
+          }
         }
+      }
 
-        // React Fiber Ağacından orijinal Markdown metnini çalma (Tam veri bütünlüğü için)
-        // Çünkü innerText ile alırsak ReactMarkdown C kodundaki /n ve " kaçışlarını siliyor.
-        let rawMarkdown = null;
-        try {
-           const getReactProps = (el) => {
-              const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
-              return key ? el[key] : null;
-           };
-           
-           // Tüm font-claude-response-body elementlerini dolaş ve içeriklerini birleştir
-           if (bodies.length > 0) {
-              const markdownParts = [];
-              for (const body of bodies) {
-                 let fiber = getReactProps(body);
-                 let textFound = false;
-                 // Üst parentlara çıkıp 'children' veya 'content' içinde asıl raw metni arıyoruz
-                 for (let i = 0; i < 5; i++) {
-                    if (!fiber) break;
-                    if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') {
-                       markdownParts.push(fiber.pendingProps.children);
-                       textFound = true;
-                       break;
-                    }
-                    if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') {
-                       markdownParts.push(fiber.memoizedProps.children);
-                       textFound = true;
-                       break;
-                    }
-                    fiber = fiber.return;
-                 }
-                 // Eğer bulamazsak fallback olarak innerText deneyeceğiz sonra
-              }
-              if (markdownParts.length > 0) {
-                 rawMarkdown = markdownParts.join('\n\n');
-              }
-           }
-        } catch(e) {}
-
-        const clone = container.cloneNode(true);
-        clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
-
-        const finalRawText = rawMarkdown ? rawMarkdown.trim() : clone.innerText.trim();
-
-        return { 
-          text: finalRawText, 
-          html: clone.innerHTML 
+      // React Fiber Ağacından orijinal Markdown metnini çalma (Tam veri bütünlüğü için)
+      // Çünkü innerText ile alırsak ReactMarkdown C kodundaki /n ve " kaçışlarını siliyor.
+      let rawMarkdown = null;
+      try {
+        const getReactProps = (el) => {
+          const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+          return key ? el[key] : null;
         };
+
+        // Tüm font-claude-response-body elementlerini dolaş ve içeriklerini birleştir
+        if (bodies.length > 0) {
+          const markdownParts = [];
+          for (const body of bodies) {
+            let fiber = getReactProps(body);
+            let textFound = false;
+            // Üst parentlara çıkıp 'children' veya 'content' içinde asıl raw metni arıyoruz
+            for (let i = 0; i < 5; i++) {
+              if (!fiber) break;
+              if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') {
+                markdownParts.push(fiber.pendingProps.children);
+                textFound = true;
+                break;
+              }
+              if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') {
+                markdownParts.push(fiber.memoizedProps.children);
+                textFound = true;
+                break;
+              }
+              fiber = fiber.return;
+            }
+            // Eğer bulamazsak fallback olarak innerText deneyeceğiz sonra
+          }
+          if (markdownParts.length > 0) {
+            rawMarkdown = markdownParts.join('\n\n');
+          }
+        }
+      } catch (e) { }
+
+      const clone = container.cloneNode(true);
+      clone.querySelectorAll('button, .sr-only, script, style, .hidden').forEach(el => el.remove());
+
+      const finalRawText = rawMarkdown ? rawMarkdown.trim() : clone.innerText.trim();
+
+      return {
+        text: finalRawText,
+        html: clone.innerHTML
+      };
     });
 
-    const finalText = finalDomData.text;
+    // fullResponse: streaming sırasında React Fiber'dan alındı (tool_call tag'leri sağlam).
+    // finalDomData: döngü bittikten sonra DOM'dan okundu (Fiber başarısız olursa innerText'e düşer, tag'ler kaybolur).
+    // Her zaman fullResponse'u kullan; boşsa finalDomData'ya dön.
+    const finalText = fullResponse || finalDomData.text;
     const finalHtml = finalDomData.html;
 
     console.log(`\n✅ Yanıt Tamamlandı (${finalText.length} char)`);
 
     // ── FIX 4: Tüm tool call'ları parse et ──────────────────────────────
-    const toolCalls = parseToolCalls(finalText, finalHtml);
+    const { toolCalls, cleanText } = parseToolCalls(finalText, finalHtml);
 
     if (toolCalls.length > 0 && tools.length > 0) {
       cleanup();
-      const preambleText = finalText.replace(/(?:<|&lt;)tool_call(?:>|&gt;)[\s\S]*?(?:<|&lt;)\/tool_call(?:>|&gt;)/g, '').trim();
+      const preambleText = cleanText;
 
       if (stream && !res.writableEnded) {
         sendToolUseSSE(res, requestedModel, toolCalls, preambleText);
       } else if (!stream && !res.writableEnded) {
         const content = [];
         if (preambleText) {
-           content.push({ type: 'text', text: preambleText });
+          content.push({ type: 'text', text: preambleText });
         }
         toolCalls.forEach((tc, i) => {
-           content.push({
-             type: 'tool_use',
-             id: 'toolu_' + Date.now() + '_' + i,
-             name: tc.name,
-             input: tc.input
-           });
+          content.push({
+            type: 'tool_use',
+            id: 'toolu_' + Date.now() + '_' + i,
+            name: tc.name,
+            input: tc.input
+          });
         });
         res.json({ id: 'msg_' + Date.now(), type: 'message', role: 'assistant', model: requestedModel, content, stop_reason: 'tool_use', usage: FAKE_USAGE });
       }

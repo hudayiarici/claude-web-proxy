@@ -168,25 +168,33 @@ function parseToolCalls(text, rawHtml = '') {
   let match;
   // Hem rawHtml hem text üstünde arayalım
   const targets = [rawHtml, text];
-  for (const target of targets) {
+  const seenJson = new Set(); // Mükerrer araç çağrılarını engellemek için
 
+  for (const target of targets) {
     while ((match = regex.exec(target)) !== null) {
       let jsonStr = match[1].trim();
       jsonStr = jsonStr.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 
-
       try {
         const data = JSON.parse(jsonStr);
         if (data.name && data.input !== undefined) {
-           if (data.input.content) data.input.content = fixCStringNewlines(data.input.content);
-           results.push(data);
+           const sign = JSON.stringify(data);
+           if (!seenJson.has(sign)) {
+              seenJson.add(sign);
+              if (data.input.content) data.input.content = fixCStringNewlines(data.input.content);
+              results.push(data);
+           }
         }
       } catch (e) {
         console.log("❌ HTML Regex JSON Parse Hatası:", e.message, "-> Kurtarmaya çalışılıyor...");
         const recovered = extractEmergency(jsonStr);
         if (recovered) {
-           console.log("✅ Regex ile kurtarıldı:", recovered.name);
-           results.push(recovered);
+           const sign = JSON.stringify(recovered);
+           if (!seenJson.has(sign)) {
+              seenJson.add(sign);
+              console.log("✅ Regex ile kurtarıldı:", recovered.name);
+              results.push(recovered);
+           }
         } else {
            require('fs').writeFileSync('debug-json-fail.txt', "HTML REGEX FAIL:\n" + e.message + "\n\nHTML STR = " + jsonStr);
         }

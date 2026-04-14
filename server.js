@@ -146,22 +146,33 @@ function getProjectRules() {
   return '';
 }
 
-function computeEnvInfo() {
+function computeEnvInfo(sysPrompt = '') {
+  let dynamicCwd = process.cwd();
+  // Claude Code CLI asıl çalıştığı dizini system prompt içerisinde <working_directory> veya benzer bloklarla iletir
+  if (sysPrompt) {
+    const cwdMatch = sysPrompt.match(/<working_directory>\s*([^<]+)\s*<\/working_directory>/i) 
+                  || sysPrompt.match(/Working directory:?\s*([^\n<]+)/i)
+                  || sysPrompt.match(/cwd:?\s*([^\n<]+)/i);
+    if (cwdMatch && cwdMatch[1]) {
+      dynamicCwd = cwdMatch[1].trim();
+    }
+  }
+
   const info = {
     platform: os.platform(),
     release: os.release(),
-    cwd: process.cwd(),
+    cwd: dynamicCwd,
     shell: process.env.SHELL || (os.platform() === 'win32' ? 'powershell' : 'bash'),
   };
   return `\n# Environment\n- Platform: ${info.platform}\n- OS Version: ${info.release}\n- CWD: ${info.cwd}\n- Shell: ${info.shell}\n`;
 }
 
 // ─── Konuşma geçmişini prompt'a çevir — talimat BAŞA gelir ─────────────────
-function buildPrompt(messages, tools, includePreamble = true) {
+function buildPrompt(messages, tools, sysPrompt = '', includePreamble = true) {
   const hasTool = tools && tools.length > 0 && includePreamble;
 
   // Çevre ve Proje Kuralları
-  const envInfo = hasTool ? computeEnvInfo() : '';
+  const envInfo = hasTool ? computeEnvInfo(sysPrompt) : '';
   const projectRules = hasTool ? getProjectRules() : '';
 
   // Talimat en başa — claude.ai conversation'dan önce görsün
@@ -610,7 +621,14 @@ app.post('/v1/messages', async (req, res) => {
   const tools = req.body.tools || [];
   const requestedModel = req.body.model || 'harici';
 
-  const tempFullPrompt = buildPrompt(messages, tools, false);
+  let systemPrompt = '';
+  if (typeof req.body.system === 'string') {
+    systemPrompt = req.body.system;
+  } else if (Array.isArray(req.body.system)) {
+    systemPrompt = req.body.system.map(s => s.text || '').join('\n');
+  }
+
+  const tempFullPrompt = buildPrompt(messages, tools, systemPrompt, false);
   const lastMsg = messages[messages.length - 1]?.content || '';
   const dedupKey = (typeof lastMsg === 'string' ? lastMsg : JSON.stringify(lastMsg)) + '_len_' + messages.length;
 
@@ -698,8 +716,8 @@ app.post('/v1/messages', async (req, res) => {
     if (activeSessionMessages && messages.length >= activeSessionMessages.length && activeSessionMessages.length > 0) {
       // JSON.stringify yerine buildPrompt ile renderlenmiş metni karşılaştırıyoruz.
       // Çünkü Claude Code geçmiş mesajlara 'cache_control' veya ufak gizli meta değişiklikleri ekleyebiliyor!
-      const prevStr = buildPrompt(activeSessionMessages, tools, false);
-      const currStr = buildPrompt(messages.slice(0, activeSessionMessages.length), tools, false);
+      const prevStr = buildPrompt(activeSessionMessages, tools, systemPrompt, false);
+      const currStr = buildPrompt(messages.slice(0, activeSessionMessages.length), tools, systemPrompt, false);
       if (prevStr === currStr) {
         reuseSession = true;
         diffMessages = messages.slice(activeSessionMessages.length);

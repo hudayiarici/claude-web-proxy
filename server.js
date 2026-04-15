@@ -836,42 +836,78 @@ NOT: Bu seninle terminal arasındaki "Kullanıcı Köprüsü" (User-Assisted Wor
     await browserPage.keyboard.press('Enter');
     console.log('⬆️  Gönderildi, yanıt bekleniyor...');
 
-    // Yanıtın başlamasını bekle
+    // Yanıtın başlamasını bekle (Eş zamanlı olarak Limit kontrolü yap)
     try {
       await browserPage.waitForFunction(() => {
+        // 1. Yanıtın başladığına dair işaretler
         const stopBtn = document.querySelector('button[aria-label*="Stop"], button[aria-label*="Durdur"], button[aria-label*="Interrupt"]');
         const msgs = document.querySelectorAll('.font-claude-response-body, [data-testid="assistant-message"]');
-        return !!stopBtn || msgs.length > 0;
+        
+        // 2. Limit dolduğuna dair işaretler (İngilizce + Türkçe)
+        const limitTexts = [
+          'out of messages until', 'message limit reached', 'try again after', 
+          'explore our pro plan', 'upgrade to claude pro', 'hit your free message limit',
+          'hit your limit', 'limits will reset', 'limit will reset',
+          'keep chatting with claude', 'please try again later', 'daily limit reached',
+          'reached your limit', 'you’ve hit your limit', 'upgrade to keep chatting',
+          'you hit your message limit',
+          'mesaj limitinize ulaştınız', 'mesaj hakkınız kalmadı', 'daha sonra tekrar deneyin',
+          'claude pro\'ya geçin', 'sohbete devam et', 'ücretsiz mesaj limit'
+        ];
+        
+        // Sağ üst bildirimleri (toast) ve modalları kapsayan seçiciler
+        const selectors = ['div', 'p', 'span', 'button', 'a', 'h1', 'h2', '[role="alert"]', '[data-testid*="toast"]', '.toast-content'];
+        let limitFound = false;
+        for (const sel of selectors) {
+          const elements = document.querySelectorAll(sel);
+          for (const el of elements) {
+            const text = (el.innerText || '').toLowerCase();
+            if (limitTexts.some(lt => text.includes(lt)) && text.length < 350) {
+              limitFound = true;
+              break;
+            }
+          }
+          if (limitFound) break;
+        }
+
+        return !!stopBtn || msgs.length > 0 || limitFound;
       }, { timeout: 15000 });
-      console.log('📡 Yanıt başladı, okunuyor...');
+      console.log('📡 Yanıt veya Limit sinyali alındı...');
     } catch (e) {
-      console.log('⚠️ Yanıt başlangıcı tespit edilemedi...');
+      console.log('⚠️ Yanıt başlangıcı veya Limit uyarısı tespit edilemedi (Timeout)...');
     }
 
     // ── KULLANIM LİMİTİ KONTROLÜ (RATE LIMIT) ─────────────────────────────
-    const limitErrorDetails = await browserPage.evaluate(() => {
-      // Sadece belirli kelimeleri içeren görünür metinleri ara
-      const selectors = ['div', 'p', 'span', 'button', 'a', 'h2'];
-      for (const sel of selectors) {
-        const elements = Array.from(document.querySelectorAll(sel));
-        for (const el of elements) {
-          const text = (el.innerText || '').toLowerCase();
-          if (
-            (text.includes('out of messages until') || 
-             text.includes('message limit reached') || 
-             text.includes('try again after') ||
-             text.includes('explore our pro plan') ||
-             text.includes('upgrade to claude pro') ||
-             text.includes('hit your free message limit') ||
-             text.includes('keep chatting with claude')) && 
-            text.length < 350
-          ) {
-            return el.innerText || 'Claude Free Limit Reached (Modal Detected)';
+    // Birkaç kez dene (bazı modallar geç yüklenebilir)
+    let limitErrorDetails = null;
+    for (let i = 0; i < 5; i++) {
+      limitErrorDetails = await browserPage.evaluate(() => {
+        const limitTexts = [
+          'out of messages until', 'message limit reached', 'try again after', 
+          'explore our pro plan', 'upgrade to claude pro', 'hit your free message limit',
+          'hit your limit', 'limits will reset', 'limit will reset',
+          'keep chatting with claude', 'please try again later', 'daily limit reached',
+          'reached your limit', 'you’ve hit your limit', 'upgrade to keep chatting',
+          'you hit your message limit',
+          'mesaj limitinize ulaştınız', 'mesaj hakkınız kalmadı', 'daha sonra tekrar deneyin',
+          'claude pro\'ya geçin', 'sohbete devam et', 'ücretsiz mesaj limit'
+        ];
+        
+        const selectors = ['div', 'p', 'span', 'button', 'a', 'h1', 'h2', '[role="alert"]', '[data-testid*="toast"]', '.toast-content'];
+        for (const sel of selectors) {
+          const elements = Array.from(document.querySelectorAll(sel));
+          for (const el of elements) {
+            const text = (el.textContent || el.innerText || '').toLowerCase().trim();
+            if (limitTexts.some(lt => text.includes(lt)) && text.length < 500) {
+              return el.innerText || el.textContent || 'Claude Limit Reached (Detected)';
+            }
           }
         }
-      }
-      return null;
-    });
+        return null;
+      });
+      if (limitErrorDetails) break;
+      await new Promise(r => setTimeout(r, 500)); // 500ms bekle ve tekrar dene
+    }
 
     if (limitErrorDetails) {
       console.log(`🚨 KULLANIM LIMITI UYARISI YAKALANDI: ${limitErrorDetails.trim().split('\n')[0]}`);

@@ -8,6 +8,7 @@ Bu proje, **Claude.ai** web arayüzünü bir API gibi kullanmanıza olanak sağl
 - **Otomatik Browser Yönetimi:** Playwright kullanarak tarayıcıyı (Chromium) otomatik olarak yönetir ve `claude.ai` üzerinden işlemleri gerçekleştirir.
 - **Araç Çağırma (Tool Use) Desteği:** Claude'un ürettiği terminal komutlarını ve dosya işlemlerini (`Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`) otomatik olarak yakalar ve istemciye iletir.
 - **Hafıza Yönetimi:** Oturum sınırına gelindiğinde mevcut konuşma geçmişini `CLAUDE.md` dosyasına yedekler, böylece yeni bir oturumda bağlam kaybolmaz.
+- **Gelişmiş Limit Tespiti:** Claude'un ücretsiz kullanım limitlerini (modal, bildirim, toast) hem İngilizce hem de Türkçe dillerinde anında tespit eder ve süreci otomatik olarak sonlandırarak hafızayı yedekler.
 - **Dosya/Resim Desteği:** Base64 formatındaki dosyaları ve resimleri otomatik olarak ayıklar ve Claude'a yükler.
 - **Profil Desteği:** Birden fazla kullanıcı profili (`start-web-proxy1.sh`, `start-web-proxy2.sh` vb.) ile farklı hesaplar arasında geçiş yapmayı kolaylaştırır.
 - **Streaming (SSE) Desteği:** Yanıtları gerçek zamanlı olarak akış şeklinde iletir.

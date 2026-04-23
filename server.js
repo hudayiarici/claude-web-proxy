@@ -728,8 +728,13 @@ app.post('/v1/messages', async (req, res) => {
       const lastActiveUserMsg = [...activeSessionMessages].reverse().find(m => m.role === 'user');
 
       if (lastUserMsg && lastActiveUserMsg) {
-        const c1 = (typeof lastUserMsg.content === 'string' ? lastUserMsg.content : JSON.stringify(lastUserMsg.content)).substring(0, 50);
-        const c2 = (typeof lastActiveUserMsg.content === 'string' ? lastActiveUserMsg.content : JSON.stringify(lastActiveUserMsg.content)).substring(0, 50);
+        // Daha güvenilir karşılaştırma: İlk 200 karakter + uzunluk eşleşmesi
+        const getCompareKey = (msg) => {
+          const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+          return raw.substring(0, 200) + '__len_' + raw.length;
+        };
+        const c1 = getCompareKey(lastUserMsg);
+        const c2 = getCompareKey(lastActiveUserMsg);
 
         // Eğer son kullanıcı mesajı bir öncekiyle aynıysa veya bir önceki bizim aktif oturumumuzda varsa:
         if (c1 === c2) {
@@ -740,7 +745,7 @@ app.post('/v1/messages', async (req, res) => {
       }
       
       if (!reuseSession) {
-        console.log(`🔍 Oturum eşleşmedi (Sondaki mesajlar farklı). Yeni oturum açılıyor...`);
+        console.log(`🔍 Oturum eşleşmedi (Sondaki mesajlar farklı). Mevcut sayfa kontrol ediliyor...`);
       }
     }
 
@@ -763,12 +768,25 @@ NOT: Bu seninle terminal arasındaki "Kullanıcı Köprüsü" (User-Assisted Wor
     // ── Gelişmiş Navigasyon ve Fallback ──────────────────────────────────
     let navigated = false;
 
-    // Input kutusu hala sayfada var mı kontrolü (Session patlamışsa /new'e düşürtürüz)
-    const hasInput = reuseSession ? await browserPage.evaluate(() => !!document.querySelector('div[contenteditable="true"]')) : false;
+    // Her durumda önce input kutusu var mı kontrol et — SAYFA YENİLEMEYİ ÖNLER
+    let hasInput = false;
+    try {
+      hasInput = await browserPage.evaluate(() => !!document.querySelector('div[contenteditable="true"]'));
+    } catch (e) {
+      console.log('⚠️ Input kutusu kontrolünde hata (sayfa muhtemelen kapanmış):', e.message);
+    }
 
-    if (reuseSession && hasInput) {
-      navigated = true; // Zaten doğru sayfadayız ve input var
+    if (hasInput) {
+      // Sayfa mevcut ve input kutusu var — YENİLEMEYE GEREK YOK
+      navigated = true;
+      if (reuseSession) {
+        console.log('♻️ Mevcut oturum devam ediyor (input mevcut).');
+      } else {
+        console.log('📌 Oturum eşleşmedi ama sayfa hâlâ aktif — yenileme atlanıyor.');
+      }
     } else {
+      // Input kutusu yok — sayfa bozulmuş veya ilk açılış, /new'e git
+      console.log('🔄 Input kutusu bulunamadı, yeni sayfa açılıyor...');
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           await browserPage.goto('https://claude.ai/new', { timeout: 60000 });
@@ -779,11 +797,13 @@ NOT: Bu seninle terminal arasındaki "Kullanıcı Köprüsü" (User-Assisted Wor
           await new Promise(r => setTimeout(r, 2000));
         }
       }
+      if (navigated) {
+        // Yeni sayfanın yüklenmesi için bekle
+        await new Promise(r => setTimeout(r, 2000));
+      }
     }
 
     if (!navigated) throw new Error('Claude sayfası (yeni veya mevcut) açılamadı');
-
-    await new Promise(r => setTimeout(r, 2000));
 
     // Gönderilecek yeni eylem yoksa boşluk atıp beklemesini önlüyoruz
     if (finalPromptText.length === 0 && reuseSession) {

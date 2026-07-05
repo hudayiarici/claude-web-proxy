@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const os = require('os');
@@ -83,21 +84,22 @@ function extractAndSaveFiles(messages) {
       }
 
       // b. Öneksiz devasa ham (raw) base64 yığınları (Örn: komut satırından cat/base64 ile çekilen)
-      // Yaklaşık 500 karakterden büyük, salt base64 parçalarını hedefle (Boşlukları atla)
+      // 1000+ karakterlik, salt base64 parçalarını hedefle (Boşlukları atla)
       const rawRegex = /([A-Za-z0-9+/=]{1000,})/g;
       let rawMatch;
       while ((rawMatch = rawRegex.exec(c.text)) !== null) {
         const rawData = rawMatch[1];
         // data:image... içinde yakalanmışsa zaten üstte yakalanmıştır, double extraction olmaması için basit bir check:
-        // Fakat explicitRegex tüm data:image blockunu yakaladığı için sorun yok, rawData'yı resim mi PDF mi diye tahmin edeceğiz.
-        let extension = 'bin'; // varsayılan
+        // Fakat explicitRegex tüm data:image blockunu yakaladığı için sorun yok, rawData'yı imzasından tanıyacağız.
+        let extension = null;
         if (rawData.startsWith('iVBORw0KGgo')) extension = 'png';
         else if (rawData.startsWith('/9j/')) extension = 'jpg';
         else if (rawData.startsWith('JVBERi0')) extension = 'pdf';
         else if (rawData.startsWith('R0lGOD')) extension = 'gif';
-        
-        // Eğer bilinmeyen devasa bir base64 ise yine resim atıp şansımızı deneyelim veya default jpg olsun ki web arayüzü kabul etsin
-        if (extension === 'bin') extension = 'jpg';
+
+        // Bilinen bir dosya imzası yoksa ATLA. Aksi halde uzun hash/token/minified
+        // metinler yanlışlıkla sahte resim olarak yüklenir.
+        if (!extension) continue;
 
         const filename = `raw_upload_${Date.now()}_${Math.floor(Math.random() * 1000)}.${extension}`;
         const filepath = path.join(SCRATCH_DIR, filename);
@@ -160,10 +162,28 @@ function saveMemoryToClaudeMd(messages) {
       return `- ${role}: ${text.substring(0, 500)}${text.length > 500 ? '...' : ''}`;
     }).join('\n');
 
-    const fullContent = `## Claude Güncel Hafıza (${new Date().toLocaleString('tr-TR')})\n- **Durum:** Limit dolduğu için otomatik yedeklendi.\n- **Son Konuşma Özeti:**\n${summary}\n\n## Claude Added Memories\n`;
-    
+    const newEntry = `## Claude Güncel Hafıza (${new Date().toLocaleString('tr-TR')})\n- **Durum:** Limit dolduğu için otomatik yedeklendi.\n- **Son Konuşma Özeti:**\n${summary}\n`;
+
+    // Mevcut hafızayı EZME — üzerine ekle. Aksi halde her limitte önceki
+    // "Claude Added Memories" ve tüm geçmiş özetler silinir.
+    let existing = '';
+    if (fs.existsSync(claudeMdPath)) {
+      existing = fs.readFileSync(claudeMdPath, 'utf8');
+    }
+    if (!existing.includes('## Claude Added Memories')) {
+      existing = `${existing.trim()}\n\n## Claude Added Memories\n`.trimStart();
+    }
+
+    // Yeni özeti "## Claude Added Memories" başlığından hemen sonra ekle,
+    // böylece kalıcı hafıza notları en altta korunur.
+    const marker = '## Claude Added Memories';
+    const idx = existing.indexOf(marker);
+    const insertPos = idx + marker.length;
+    const fullContent =
+      existing.slice(0, insertPos) + '\n' + newEntry + existing.slice(insertPos);
+
     fs.writeFileSync(claudeMdPath, fullContent, 'utf8');
-    console.log(`💾 Hafıza CLAUDE.md dosyasına otomatik yedeklendi.`);
+    console.log(`💾 Hafıza CLAUDE.md dosyasına eklendi (önceki içerik korundu).`);
   } catch (e) {
     console.error('❌ Hafıza yedekleme hatası:', e.message);
   }
@@ -636,7 +656,11 @@ app.post('/v1/messages', async (req, res) => {
   // ── Dahili Claude Code istekleri ve ARAÇSIZ mesajlar (Token Koruması) ───
   if (!tools || tools.length === 0) {
     console.log('⚡ Araçsız (ham) mesaj bypass ediliyor... (Limit harcanmadı)');
-    if (tempFullPrompt.includes('title')) {
+    // Sadece "title" kelimesini içeren HER mesajı değil, gerçek başlık-üretme
+    // talebini yakala (Claude Code'un dahili başlık isteği JSON döndürmeli).
+    const titleReqRegex = /\b(write|generate|create|produce|suggest|come up with)\b[^.\n]{0,60}\btitle\b/i;
+    const isTitleRequest = titleReqRegex.test(tempFullPrompt) || titleReqRegex.test(systemPrompt);
+    if (isTitleRequest) {
       return res.json({ content: [{ type: 'text', text: '{"title": "Chat"}' }], role: 'assistant', model: requestedModel });
     }
     // Aksi halde düz bir merhaba mesajı dönüp konuyu kapat, gerçek agent emri geldiğinde claude'a gidecek
@@ -838,13 +862,32 @@ NOT: Bu seninle terminal arasındaki "Kullanıcı Köprüsü" (User-Assisted Wor
     await browserPage.keyboard.up('Control');
     await browserPage.keyboard.press('Backspace');
 
-    // Clipboard paste — insertText'te '<' '>' bozulabilir
-    await browserPage.evaluate(async (text) => {
-      await navigator.clipboard.writeText(text);
-    }, finalPromptText);
-    await browserPage.keyboard.down('Control');
-    await browserPage.keyboard.press('v');
-    await browserPage.keyboard.up('Control');
+    // Clipboard paste — insertText'te '<' '>' bozulabilir. Ancak pano izni/odak
+    // yoksa writeText sessizce başarısız olup BOŞ prompt gönderilir; bu yüzden
+    // gerçekten girdi mi doğrula, girmediyse insertText'e düş.
+    let pasted = false;
+    try {
+      await browserPage.evaluate(async (text) => {
+        await navigator.clipboard.writeText(text);
+      }, finalPromptText);
+      await browserPage.keyboard.down('Control');
+      await browserPage.keyboard.press('v');
+      await browserPage.keyboard.up('Control');
+      await new Promise(r => setTimeout(r, 300));
+      const editorLen = await browserPage.evaluate((sel) => {
+        const el = document.querySelector(sel);
+        return el ? (el.innerText || '').trim().length : 0;
+      }, editorSelector);
+      pasted = editorLen > 0;
+    } catch (e) {
+      console.log('⚠️ Pano ile yapıştırma başarısız:', e.message);
+    }
+
+    if (!pasted) {
+      console.log('↩️ Pano çalışmadı, insertText fallback kullanılıyor...');
+      await browserPage.click(editorSelector);
+      await browserPage.keyboard.insertText(finalPromptText);
+    }
 
     await new Promise(r => setTimeout(r, 500));
 
@@ -981,7 +1024,16 @@ NOT: Bu seninle terminal arasındaki "Kullanıcı Köprüsü" (User-Assisted Wor
     let textBlockOpened = false;
     let isGenerating = true;
 
+    // Duvar-saat güvenlik sınırı: UI donması veya "Stop" butonunun DOM'da
+    // takılı kalması durumunda döngünün sonsuza kadar dönmesini engeller.
+    const loopStart = Date.now();
+    const MAX_LOOP_MS = Number(process.env.MAX_RESPONSE_MS) || 300000; // 5 dk
+
     while (stableCount < maxStable || isGenerating) {
+      if (Date.now() - loopStart > MAX_LOOP_MS) {
+        console.log(`⏱️ Yanıt ${Math.round(MAX_LOOP_MS / 1000)}s içinde tamamlanmadı, döngüden güvenle çıkılıyor...`);
+        break;
+      }
       const currentText = await browserPage.evaluate((skipCount) => {
         const allBodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
         let bodies = allBodies.slice(skipCount);
@@ -1226,8 +1278,12 @@ NOT: Bu seninle terminal arasındaki "Kullanıcı Köprüsü" (User-Assisted Wor
   }
 });
 
-app.listen(port, '0.0.0.0', async () => {
-  console.log(`🚀 Proxy ready at http://localhost:${port}`);
+// Varsayılan olarak SADECE localhost'a bağlan — 0.0.0.0, aynı ağdaki herkesin
+// giriş yapılmış Claude.ai oturumu üzerinden istek atmasına izin verirdi.
+// Bilinçli olarak LAN'a açmak istersen: HOST=0.0.0.0 ile başlat.
+const host = process.env.HOST || '127.0.0.1';
+app.listen(port, host, async () => {
+  console.log(`🚀 Proxy ready at http://${host}:${port}`);
   const { page } = await launchBrowser();
   browserPage = page;
   browserPage.setDefaultTimeout(0);

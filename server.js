@@ -289,10 +289,32 @@ Kullanıcı şu an terminaline kopyalamak üzere senden ilk komutu veya eylemi b
 ---
 KONUŞMA GEÇMİŞİ:
 ` : '';
+  // ─── <task-notification> XML'ini okunabilir özet satırına dönüştür ────────
+  // Bu XML'ler Claude Code'un coordinator→worker bildirim formatıdır.
+  // Claude.ai web UI'ına ham XML göndermek yerine kısa bir özet satırı yeterli.
+  const formatTaskNotification = (str) => {
+    if (!str || !str.includes('<task-notification>')) return str;
+    return str.replace(
+      /<task-notification>[\s\S]*?<\/task-notification>/g,
+      (match) => {
+        const getId  = (s) => { const m = s.match(/<task-id>([^<]+)<\/task-id>/);     return m ? m[1].trim() : '?'; };
+        const getStat= (s) => { const m = s.match(/<status>([^<]+)<\/status>/);       return m ? m[1].trim() : '?'; };
+        const getSum = (s) => { const m = s.match(/<summary>([\s\S]*?)<\/summary>/);  return m ? m[1].trim().substring(0, 120) : ''; };
+        const id   = getId(match);
+        const stat = getStat(match);
+        const sum  = getSum(match);
+        const icon = stat === 'completed' ? '✅' : stat === 'failed' ? '❌' : '🛑';
+        return `[Worker ${id}: ${icon} ${stat}${sum ? ' — ' + sum : ''}]`;
+      }
+    );
+  };
+
   // Devasa base64 text bloklarını temizleyen UI kısaltıcı yardımcı fonksiyon
   const cleanBase64Texts = (str) => {
      if (!str) return str;
-     let cleaned = str.replace(/data:image\/[a-zA-Z0-9]+;base64,[A-Za-z0-9+/=]+/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
+     // Önce task-notification XML'lerini filtrele
+     let cleaned = formatTaskNotification(str);
+     cleaned = cleaned.replace(/data:image\/[a-zA-Z0-9]+;base64,[A-Za-z0-9+/=]+/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
      // 1000 karakterden uzun ham base64'leri de aynı şekilde kısalt
      cleaned = cleaned.replace(/[A-Za-z0-9+/=]{1000,}/g, '[DOSYA EKLENTI OLARAK YÜKLENDİ]');
      // CLI tarafından basılan gereksiz "Session continued" loglarını ve dosya inject taglerini kısalt
@@ -320,7 +342,20 @@ KONUŞMA GEÇMİŞİ:
         } else if (c.type === 'image' || c.type === 'document' || c.type === 'file') {
           lines.push(`(Bir dosya ekine yer verildi)`);
         } else if (c.type === 'tool_use') {
-          lines.push(`Sen araç çağırdın: ${c.name}(${JSON.stringify(c.input)})`);
+          // Coordinator araçlarını (Agent/SendMessage/TaskStop) özetle — tam JSON gürültülü
+          let toolSummary;
+          if (c.name === 'Agent' && c.input?.prompt) {
+            const preview = (c.input.prompt || '').substring(0, 80).replace(/\n/g, ' ');
+            toolSummary = `Agent başlattı: "${preview}${c.input.prompt?.length > 80 ? '…' : ''}"${c.input.subagent_type ? ' [' + c.input.subagent_type + ']' : ''}`;
+          } else if (c.name === 'SendMessage' && c.input?.message) {
+            const preview = (c.input.message || '').substring(0, 80).replace(/\n/g, ' ');
+            toolSummary = `Worker'a mesaj gönderdi (${c.input.to || '?'}): "${preview}${c.input.message?.length > 80 ? '…' : ''}")`;
+          } else if (c.name === 'TaskStop') {
+            toolSummary = `Worker durdurdu (${c.input?.task_id || '?'})`;
+          } else {
+            toolSummary = `Sen araç çağırdın: ${c.name}(${JSON.stringify(c.input)})`;
+          }
+          lines.push(toolSummary);
         } else if (c.type === 'tool_result') {
           let resultText = extractToolResultText(c.content);
           resultText = cleanBase64Texts(resultText);

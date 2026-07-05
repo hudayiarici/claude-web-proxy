@@ -369,53 +369,186 @@ KONUŞMA GEÇMİŞİ:
   return preamble + lines.join('\n');
 }
 
-// ─── Hafıza Yönetimi: Çok uzun geçmişi sıkıştır ───────────────────────────
-// tool_use/tool_result çiftleri AYRILMAZ — ikisi de tutulur veya ikisi de atılır.
-function compactSessionMessages(messages, limit = 40) {
-  if (messages.length <= limit) return messages;
-  console.log(`🧹 Hafıza Yönetimi: ${messages.length} mesaj içinden ${messages.length - 25} tanesi sıkıştırılıyor...`);
-  
-  // İlk mesajı (genellikle en önemli bağlam) ve son 24 mesajı tut
-  const keptFirst = messages[0];
-  let keptLast = messages.slice(-24);
-  const removedCount = messages.length - 25;
+// ─── Hafıza Yönetimi ────────────────────────────────────────────────────────
+// Eşik değerleri:
+//   AI_COMPACT_THRESHOLD  (40): LLM tabanlı özet tetiklenir (yüksek kalite)
+//   SIMPLE_COMPACT_LIMIT  (60): Acil senkron truncation yedek (LLM yoksa)
+const AI_COMPACT_THRESHOLD  = 40;
+const SIMPLE_COMPACT_LIMIT  = 60;
 
-  // ── Tool çifti koruması ──────────────────────────────────────────────────
-  // keptLast'ın başı bir tool_result içeriyorsa, eşleşen tool_use aynı
-  // assistant mesajında olmalı. Eğer o assistant mesajı kırpıldıysa
-  // orphan tool_result'ları keptLast'tan at.
+// tool_use/tool_result çifti koruması: orphan result'ları keptLast başından at
+function _applyOrphanProtection(keptLast) {
   const hasOrphanToolResult = (msgs) => {
-    // tool_result olan ilk user mesajını bul
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
-      if (m.role !== 'user') continue;
-      if (!Array.isArray(m.content)) continue;
-      const hasResult = m.content.some(c => c.type === 'tool_result');
-      if (!hasResult) continue;
-      // Bu user mesajından önce bir assistant tool_use var mı?
-      const prevAssistant = msgs.slice(0, i).reverse().find(x => x.role === 'assistant');
-      if (!prevAssistant) return i; // orphan — tool_use yok
-      if (!Array.isArray(prevAssistant.content)) return i;
-      const hasToolUse = prevAssistant.content.some(c => c.type === 'tool_use');
-      if (!hasToolUse) return i; // orphan — eşleşen tool_use yok
-      return -1; // çift sağlam
+      if (m.role !== 'user' || !Array.isArray(m.content)) continue;
+      if (!m.content.some(c => c.type === 'tool_result')) continue;
+      const prevAst = msgs.slice(0, i).reverse().find(x => x.role === 'assistant');
+      if (!prevAst || !Array.isArray(prevAst.content)) return i;
+      if (!prevAst.content.some(c => c.type === 'tool_use')) return i;
+      return -1;
     }
     return -1;
   };
-
-  // Orphan tool_result'ları baştan at (çift bulunana veya liste bitene dek)
   let orphanIdx;
   while ((orphanIdx = hasOrphanToolResult(keptLast)) !== -1) {
     console.log(`🔗 Orphan tool_result koruması: keptLast[0..${orphanIdx}] atılıyor`);
     keptLast = keptLast.slice(orphanIdx + 1);
     if (keptLast.length === 0) break;
   }
+  return keptLast;
+}
 
+// Senkron yedek compaction (limit=60, LLM yoksa devreye girer)
+function compactSessionMessages(messages, limit = SIMPLE_COMPACT_LIMIT) {
+  if (messages.length <= limit) return messages;
+  console.log(`🧹 Senkron compaction: ${messages.length} → basit truncation (limit ${limit})`);
+  const keptFirst = messages[0];
+  let keptLast = _applyOrphanProtection(messages.slice(-24));
+  const removedCount = messages.length - 1 - keptLast.length;
   return [
     keptFirst,
     { role: 'user', content: `[Sistem Notu: Konuşmanın ortasındaki ${removedCount} mesaj token tasarrufu için otomatik olarak temizlendi.]` },
     ...keptLast
   ];
+}
+
+// ─── LLM Tabanlı AI Compaction (21_compact_service.md'den ilham) ────────────
+// Tarayıcı kilidi alındıktan SONRA çağrılır. Claude.ai'ya özetleme isteği
+// gönderir, 7 bölümlü yapılandırılmış özet alır, eski mesajları değiştirir.
+async function aiCompactMessages(messages, page) {
+  const KEEP_TAIL = 18;  // son 18 mesaj dokunulmaz kalır
+  const toSummarize = messages.slice(0, messages.length - KEEP_TAIL);
+  let tail = _applyOrphanProtection(messages.slice(-KEEP_TAIL));
+
+  if (toSummarize.length < 6) return messages; // çok az, değmez
+
+  const convText = buildPrompt(toSummarize, [], '', false);
+
+  const summaryPrompt =
+`CRITICAL: Respond with TEXT ONLY. Do NOT call any tools whatsoever.
+Your entire response must be plain text — no tool calls, no JSON blocks.
+
+Your task is to create a detailed summary of the following conversation so that
+development can continue without losing context. Be thorough: include file paths,
+function names, error messages, and specific implementation details.
+
+Required sections:
+1. **Primary Request and Intent** — All explicit user requests and goals
+2. **Key Technical Concepts** — Technologies, frameworks, patterns, architectural decisions
+3. **Files and Code Sections** — Files examined/modified/created with key code snippets
+4. **Errors and Fixes** — Errors encountered and how they were resolved
+5. **Problem Solving** — Solved problems and ongoing troubleshooting approaches
+6. **Pending Tasks** — Outstanding work items not yet completed
+7. **Current Work** — Precise description of the work in progress at time of summary
+
+---
+CONVERSATION TO SUMMARIZE:
+${convText}`;
+
+  console.log(`🧠 AI Compaction başlatılıyor: ${toSummarize.length} mesaj → Claude.ai özetleyecek...`);
+
+  try {
+    // Özetleme için temiz bir sohbet başlat
+    await page.goto('https://claude.ai/new', { timeout: 60000 });
+    await new Promise(r => setTimeout(r, 2000));
+
+    const editorSel = 'div[contenteditable="true"]';
+    await page.waitForSelector(editorSel, { timeout: 15000 });
+    await page.click(editorSel);
+
+    // Prompt'u yapıştır
+    let pasted = false;
+    try {
+      await page.evaluate(async (t) => { await navigator.clipboard.writeText(t); }, summaryPrompt);
+      await page.keyboard.down('Control');
+      await page.keyboard.press('v');
+      await page.keyboard.up('Control');
+      await new Promise(r => setTimeout(r, 400));
+      const len = await page.evaluate((s) => {
+        const el = document.querySelector(s);
+        return el ? (el.innerText || '').trim().length : 0;
+      }, editorSel);
+      pasted = len > 0;
+    } catch (_) {}
+    if (!pasted) {
+      await page.click(editorSel);
+      await page.keyboard.insertText(summaryPrompt);
+    }
+    await new Promise(r => setTimeout(r, 500));
+    await page.keyboard.press('Enter');
+
+    // Yanıt başlamasını bekle
+    try {
+      await page.waitForFunction(() => {
+        const stop = document.querySelector('button[aria-label*="Stop"],button[aria-label*="Durdur"],button[aria-label*="Interrupt"]');
+        const bodies = document.querySelectorAll('.font-claude-response-body');
+        return !!stop || bodies.length > 0;
+      }, { timeout: 20000 });
+    } catch (_) {}
+
+    // Yanıtı topla
+    let summaryText = '';
+    let lastLen = 0;
+    let stable = 0;
+    let empty = 0;
+    let generating = true;
+    const loopStart = Date.now();
+    const MAX_COMPACT_MS = 120000; // 2 dakika max
+
+    while (stable < 10 || generating) {
+      if (Date.now() - loopStart > MAX_COMPACT_MS) {
+        console.log('⏱️ AI Compaction zaman aşımı, fallback...');
+        break;
+      }
+      const txt = await page.evaluate(() => {
+        const bodies = Array.from(document.querySelectorAll('.font-claude-response-body'));
+        if (!bodies.length) return '';
+        // Fiber'dan raw markdown çalmaya çalış
+        const getReactProps = (el) => {
+          const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+          return key ? el[key] : null;
+        };
+        let fiber = getReactProps(bodies[bodies.length - 1]);
+        for (let i = 0; i < 5; i++) {
+          if (!fiber) break;
+          if (fiber.pendingProps && typeof fiber.pendingProps.children === 'string') return fiber.pendingProps.children.trim();
+          if (fiber.memoizedProps && typeof fiber.memoizedProps.children === 'string') return fiber.memoizedProps.children.trim();
+          fiber = fiber.return;
+        }
+        const clone = bodies[bodies.length - 1].cloneNode(true);
+        clone.querySelectorAll('button,.sr-only,script,style,.hidden').forEach(e => e.remove());
+        return clone.innerText.trim();
+      });
+
+      if (txt.length > lastLen) { empty = 0; summaryText = txt; lastLen = txt.length; stable = 0; }
+      else if (txt.length > 0) { summaryText = txt; stable++; }
+      else { empty++; if (empty >= 20) break; }
+
+      generating = await page.evaluate(() =>
+        !!document.querySelector('button[aria-label*="Stop"],button[aria-label*="Durdur"],button[aria-label*="Interrupt"]')
+      );
+      if (generating) stable = 0;
+      await new Promise(r => setTimeout(r, 400));
+    }
+
+    if (summaryText && summaryText.length > 150) {
+      console.log(`✅ AI Compaction tamamlandı: ${toSummarize.length} mesaj → ${summaryText.length} char özet`);
+      // Oturum sıfırla — sonraki istek için yeni chat açılacak
+      activeSessionMessages = null;
+      return [
+        messages[0], // ilk mesaj (orijinal bağlam)
+        { role: 'user', content: `[Önceki konuşma — ${toSummarize.length} mesaj AI tarafından özetlendi]\n\n${summaryText}` },
+        ...tail
+      ];
+    }
+    console.log('⚠️ AI Compaction özet üretemedi (çok kısa), senkron fallback...');
+  } catch (e) {
+    console.error('⚠️ AI Compaction hatası:', e.message, '— senkron fallback kullanılıyor');
+  }
+
+  // Yedek: senkron truncation
+  return compactSessionMessages(messages, SIMPLE_COMPACT_LIMIT);
 }
 
 // ─── FIX 3: Mesajda system-reminder dışında gerçek içerik var mı? ───────────
@@ -904,6 +1037,14 @@ app.post('/v1/messages', async (req, res) => {
   try {
     if (!browserPage) throw new Error('Browser not ready');
     console.log(`📥 İşleniyor: ${dedupKey.substring(0, 50)}...`);
+
+    // ── AI Compaction (tarayıcı kilidi alındıktan SONRA) ─────────────────────
+    // Eşik: AI_COMPACT_THRESHOLD (40). Senkron compaction 60'ta zaten tetiklendi;
+    // burası 40-60 arası mesajları yüksek kaliteli LLM özetiyle sıkıştırır.
+    if (messages.length > AI_COMPACT_THRESHOLD) {
+      console.log(`🧠 AI Compaction tetiklendi (${messages.length} mesaj > eşik ${AI_COMPACT_THRESHOLD})`);
+      messages = await aiCompactMessages(messages, browserPage);
+    }
 
     // ── Stateful (Kalıcı) Oturum Kontrolü ve Diff Çıkarma ──
     let reuseSession = false;

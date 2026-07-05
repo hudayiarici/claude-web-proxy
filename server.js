@@ -4,6 +4,7 @@ const cors = require('cors');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
+const { execSync } = require('child_process');
 const { launchBrowser } = require('./scraper');
 
 const app = express();
@@ -854,11 +855,12 @@ app.get('/v1/models', (req, res) => {
 });
 
 // ─── /health ENDPOINT ────────────────────────────────────────────────────────
-app.get('/health', (req, res) => {
+app.get('/health', async (req, res) => {
   let status = 'ok';
   if (!browserReady) status = 'not_ready';
   else if (isBusy) status = 'busy';
-  res.json({
+
+  const baseResponse = {
     status,
     browserReady,
     isBusy,
@@ -867,8 +869,59 @@ app.get('/health', (req, res) => {
     totalProfiles: PROFILES.length,
     remainingProfiles: PROFILES.length - currentProfileIndex - 1,
     uptimeSeconds: Math.floor(process.uptime()),
-  });
+  };
+
+  if (req.query.diag === 'true') {
+    baseResponse.diagnostics = await runDiagnosticChecks();
+  }
+
+  res.json(baseResponse);
 });
+
+async function runDiagnosticChecks() {
+  try {
+    const memUsage = process.memoryUsage();
+    
+    // Zombie process kontrolü
+    let zombies = 0;
+    try {
+      const psOut = execSync('ps -e -o stat').toString();
+      zombies = (psOut.match(/Z/g) || []).length;
+    } catch(e) {}
+    
+    // Disk alanı kontrolü
+    let diskSpace = 'unknown';
+    try {
+      diskSpace = execSync("df -h / | tail -1 | awk '{print $4}'").toString().trim();
+    } catch(e) {}
+
+    // Açık file descriptor sayısı
+    let fdCount = 0;
+    try {
+      fdCount = fs.readdirSync(`/proc/${process.pid}/fd`).length;
+    } catch(e) {}
+
+    // Claude.ai ağ erişilebilirliği
+    let claudeReachable = false;
+    try {
+      execSync('curl -s -o /dev/null -m 3 https://claude.ai');
+      claudeReachable = true;
+    } catch(e) {}
+
+    return {
+      memory: {
+        rss_mb: Math.round(memUsage.rss / 1024 / 1024),
+        heapUsed_mb: Math.round(memUsage.heapUsed / 1024 / 1024)
+      },
+      zombie_processes: zombies,
+      available_disk_root: diskSpace,
+      open_fds: fdCount,
+      network_claude_reachable: claudeReachable
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
 
 let browserReady = false;
 

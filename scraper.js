@@ -2,9 +2,10 @@ const { chromium } = require('playwright');
 const path = require('path');
 const fs = require('fs');
 
-async function launchBrowser() {
-  const profileName = process.env.CLAUDE_PROFILE || 'claude_user_data';
-  const userDataDir = path.join(__dirname, profileName);
+async function launchBrowser(profileName) {
+  // Öncelik: açıkça verilen profil > CLAUDE_PROFILE env > varsayılan
+  const resolvedProfile = profileName || process.env.CLAUDE_PROFILE || 'claude_user_data';
+  const userDataDir = path.join(__dirname, resolvedProfile);
   
   if (!fs.existsSync(userDataDir)) {
     fs.mkdirSync(userDataDir, { recursive: true });
